@@ -121,10 +121,7 @@ func Run(demo, smoke bool) error {
 		return err
 	}
 	a.ready = true
-	if !smoke {
-		a.play.bridgeToggle.SetChecked(readBridgePref(bridgePrefPath()))
-	}
-	a.updateBridgeControls()
+	a.updateDirectControls()
 	a.updatePlay()
 	a.loadLAN()
 	a.initCloud()
@@ -161,10 +158,6 @@ func Run(demo, smoke bool) error {
 		}
 	}()
 	a.mw.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
-		if !a.stopBridgeInjection() {
-			*canceled = true
-			return
-		}
 		if !a.stopCloudSession() {
 			*canceled = true
 			return

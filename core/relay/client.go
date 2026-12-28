@@ -1,7 +1,7 @@
 package relay
 
 import (
-	"civlink/core/bridge"
+	"civlink/core/icv6frame"
 	"civlink/core/netx"
 	"context"
 	"errors"
@@ -73,7 +73,7 @@ type Client struct {
 	rxSeq       replay
 	msgID       uint32
 	lastPong    time.Time
-	reassembly  *bridge.Reassembler
+	reassembly  *icv6frame.Reassembler
 	sources     map[uint32]*sourceState
 	inbox       chan delivery
 	gone        chan uint32
@@ -340,7 +340,7 @@ func (c *Client) discardLocked() {
 	if c.reassembly != nil {
 		c.stats.ReassemblyExpired += uint64(c.reassembly.ExpiredTotal())
 	}
-	c.reassembly = bridge.NewReassemblerWithPeerLimit(3*time.Second, 16)
+	c.reassembly = icv6frame.NewReassemblerWithPeerLimit(3*time.Second, 16)
 	c.sources = make(map[uint32]*sourceState)
 	for len(c.inbox) != 0 {
 		select {
@@ -380,8 +380,8 @@ func (c *Client) sendLocked(kind Kind, channel byte, dst uint32, body []byte) er
 
 // SendICV6 sends a single game datagram as independent, unretransmitted fragments.
 func (c *Client) SendICV6(dstPeer uint32, channel byte, payload []byte) error {
-	if len(payload) > bridge.MaxICV6Datagram {
-		return bridge.ErrPayloadTooLarge
+	if len(payload) > icv6frame.MaxICV6Datagram {
+		return icv6frame.ErrPayloadTooLarge
 	}
 	if len(payload) == 0 || channel > MaxChannel || dstPeer == 0 {
 		return CodeInvalid
@@ -402,7 +402,7 @@ func (c *Client) SendICV6(dstPeer uint32, channel byte, payload []byte) error {
 		return CodeOffline
 	}
 	c.msgID++
-	frames, err := bridge.FragmentInner(bridge.InnerKindData, channel, c.state.Generation, c.msgID, payload, FragmentPayload)
+	frames, err := icv6frame.FragmentInner(icv6frame.InnerKindData, channel, c.state.Generation, c.msgID, payload, FragmentPayload)
 	if err != nil {
 		return err
 	}

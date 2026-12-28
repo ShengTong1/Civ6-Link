@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"civlink/core/bridge"
+	"civlink/core/icv6frame"
 	cloudrelay "civlink/core/relay"
 )
 
@@ -40,7 +40,7 @@ func TestPayloadBoundaries(t *testing.T) {
 		if len(p) != size {
 			t.Fatalf("payload(%d) len=%d", size, len(p))
 		}
-		frames, err := bridge.FragmentInner(bridge.InnerKindData, 0, 1, 1, p, cloudrelay.FragmentPayload)
+		frames, err := icv6frame.FragmentInner(icv6frame.InnerKindData, 0, 1, 1, p, cloudrelay.FragmentPayload)
 		if err != nil {
 			t.Fatalf("fragment %d: %v", size, err)
 		}
@@ -48,7 +48,7 @@ func TestPayloadBoundaries(t *testing.T) {
 			t.Fatalf("fragment %d produced no frames", size)
 		}
 	}
-	if _, err := bridge.FragmentInner(bridge.InnerKindData, 0, 1, 1, make([]byte, bridge.MaxICV6Datagram+1), cloudrelay.FragmentPayload); err == nil {
+	if _, err := icv6frame.FragmentInner(icv6frame.InnerKindData, 0, 1, 1, make([]byte, icv6frame.MaxICV6Datagram+1), cloudrelay.FragmentPayload); err == nil {
 		t.Fatal("4117-byte payload was not rejected")
 	}
 }
@@ -117,9 +117,9 @@ func runLoopbackSession(t *testing.T, samples, payloadSize int) (host, guest sum
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	closer, endpoint, err := startLoopbackRelay()
+	closer, endpoint, err := startLocalRelay()
 	if err != nil {
-		t.Fatalf("startLoopbackRelay: %v", err)
+		t.Fatalf("startLocalRelay: %v", err)
 	}
 	defer closer.Close()
 

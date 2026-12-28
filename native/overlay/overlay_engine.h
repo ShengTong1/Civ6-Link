@@ -13,7 +13,7 @@
 #pragma once
 
 #include "icv6_util.h"
-#include "injciv6_ipc.h"
+#include "../injciv6/inc/injciv6_ipc.h"
 #include "overlay_proto.h"
 
 #include <deque>

@@ -1,4 +1,4 @@
-package bridge
+package icv6frame
 
 import (
 	"bytes"
@@ -9,34 +9,35 @@ import (
 	"time"
 )
 
-// Inner Bridge fragment envelope (carried inside a CVLR DATA payload, or sent
-// verbatim inside a CVLR DATA frame over a direct P2P socket). 24-byte header:
+// ICV6 fragment envelope. The 24-byte header uses network byte order.
 //
 //	[0:2]  magic "CB" | [2] inner version 1 | [3] innerKind | [4] channel
 //	[5]    flags (0) | [6:8] fragIdx | [8:10] fragCount | [10:14] msgID
 //	[14:18] totalLen (original datagram bytes) | [18:22] sessionID | [22:24] fragStep
 //
 // channel == 0 is game session traffic; channel == 1+discIdx carries discovery
-// traffic for discIdx in 0..ClientDiscPortCount-1.
+// traffic for discIdx in 0..DiscoveryChannels-1.
 const (
 	InnerMagic0       = 'C'
 	InnerMagic1       = 'B'
 	InnerVersion byte = 1
 	InnerHdrLen       = 24
 
-	InnerKindData   byte = 1
-	InnerKindSignal byte = 2
+	InnerKindData byte = 1
 
 	ChannelGame byte = 0
 
-	DefaultFragPayload = 1200 // 24 (CVLR) + 24 (inner) + 1200 = 1248B on wire (< 1350B)
+	MaxICV6Datagram    = 4096 + 20 // ICV6 payload and relay header
+	DiscoveryChannels  = 4
+	DefaultFragPayload = 1136
+	MaxFrameSize       = InnerHdrLen + DefaultFragPayload
 	MaxFragmentsPerMsg = 64
 	MaxPendingMessages = 128
 )
 
 var (
 	ErrPayloadTooLarge     = errors.New("ICV6 datagram exceeds 4116-byte maximum; refusing to truncate")
-	ErrBadInnerFrame       = errors.New("malformed Bridge inner frame")
+	ErrBadInnerFrame       = errors.New("malformed ICV6 inner frame")
 	ErrFragmentMismatch    = errors.New("inconsistent fragment metadata; dropped assembly")
 	ErrReassemblyPeerLimit = errors.New("too many pending assemblies for peer")
 	ErrFragmentConflict    = errors.New("conflicting duplicate fragment payload")
@@ -53,7 +54,7 @@ func FragmentInner(innerKind, channel byte, sessionID, msgID uint32, payload []b
 	if fragStep == 0 {
 		fragStep = DefaultFragPayload
 	}
-	if fragStep < 128 || fragStep > CVLRMaxPayload-InnerHdrLen {
+	if fragStep < 128 || fragStep > MaxFrameSize-InnerHdrLen {
 		return nil, fmt.Errorf("invalid fragStep %d", fragStep)
 	}
 	fragCount := (len(payload) + fragStep - 1) / fragStep
@@ -82,8 +83,8 @@ func FragmentInner(innerKind, channel byte, sessionID, msgID uint32, payload []b
 		binary.BigEndian.PutUint32(f[18:22], sessionID)
 		binary.BigEndian.PutUint16(f[22:24], uint16(fragStep))
 		copy(f[InnerHdrLen:], payload[start:end])
-		if len(f) > CVLRMaxPayload {
-			return nil, errors.New("internal error: fragment exceeds CVLR payload budget")
+		if len(f) > MaxFrameSize {
+			return nil, errors.New("internal error: fragment exceeds inner frame budget")
 		}
 		out = append(out, f)
 	}
@@ -124,10 +125,10 @@ func parseInnerFrame(frame []byte) (innerHeader, error) {
 		fragStep: fragStep,
 		payload:  frame[InnerHdrLen:],
 	}
-	if h.kind != InnerKindData && h.kind != InnerKindSignal {
+	if h.kind != InnerKindData {
 		return innerHeader{}, ErrBadInnerFrame
 	}
-	if h.channel > byte(ClientDiscPortCount) {
+	if h.channel > byte(DiscoveryChannels) {
 		return innerHeader{}, ErrBadInnerFrame
 	}
 	if fragCnt < 1 || fragCnt > MaxFragmentsPerMsg || fragIdx >= fragCnt {
@@ -136,7 +137,7 @@ func parseInnerFrame(frame []byte) (innerHeader, error) {
 	if totalLen < 0 || totalLen > MaxICV6Datagram {
 		return innerHeader{}, ErrPayloadTooLarge
 	}
-	if fragStep < 1 || fragStep > CVLRMaxPayload-InnerHdrLen {
+	if fragStep < 1 || fragStep > MaxFrameSize-InnerHdrLen {
 		return innerHeader{}, ErrBadInnerFrame
 	}
 	// Verify non-final fragment count fits and every expected length matches exactly.
@@ -148,7 +149,7 @@ func parseInnerFrame(frame []byte) (innerHeader, error) {
 	if fragIdx == fragCnt-1 {
 		want = totalLen - minTotal
 	}
-	if len(h.payload) != want || len(frame) > CVLRMaxPayload {
+	if len(h.payload) != want || len(frame) > MaxFrameSize {
 		return innerHeader{}, ErrBadInnerFrame
 	}
 	return h, nil

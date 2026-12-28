@@ -18,29 +18,26 @@ func (a *app) smoke() error {
 			return e
 		}
 	}
+	if err := a.tabs.SetCurrentIndex(tabPlay); err != nil {
+		return err
+	}
 	p := &a.play
 	if !ipc.IsAdmin() && (!strings.Contains(p.injectNote.Text(), adminHint) || p.injectBtn.Enabled() || p.injectRemove.Enabled()) {
 		return fmt.Errorf("非管理员注入提示或按钮状态错误")
 	}
-	if p.bridgeToggle == nil || p.bridgeToggle.Checked() || !p.bridgeSettings.Enabled() || p.bridgeInvite.Enabled() || !p.injectHost.Enabled() {
-		return fmt.Errorf("Bridge 控件默认状态错误")
+	if !p.injectNIC.Enabled() || !p.injectHost.Enabled() {
+		return fmt.Errorf("直连控件默认状态错误（角色 %d，网卡按钮 %t，地址框 %t）", p.injectRole.CurrentIndex(), p.injectNIC.Enabled(), p.injectHost.Enabled())
 	}
-	p.bridgeToggle.SetChecked(true)
 	p.injectRole.SetCurrentIndex(1)
-	a.showNewBridgeInvite(bridgeSettings{RelayAddr: "127.0.0.1:34800", RelayToken: 1})
-	if _, err := parseBridgeInvite(p.bridgeInvite.Text()); err != nil || !p.bridgeCopy.Enabled() || p.injectHost.Enabled() {
-		return fmt.Errorf("Bridge 房主邀请控件状态错误")
-	}
-	a.preview()
-	if strings.Contains(a.report.Text(), p.bridgeInvite.Text()) {
-		return fmt.Errorf("Bridge 邀请意外出现在报告中")
+	a.updateDirectControls()
+	if p.injectHost.Enabled() {
+		return fmt.Errorf("直连房主地址框应禁用")
 	}
 	p.injectRole.SetCurrentIndex(0)
-	if p.bridgeInvite.Text() != "" || p.bridgeGenerate.Enabled() || !p.bridgeInvite.Enabled() {
-		return fmt.Errorf("Bridge 客机邀请控件状态错误")
+	a.updateDirectControls()
+	if !p.injectHost.Enabled() {
+		return fmt.Errorf("直连客机地址框应可用")
 	}
-	p.bridgeToggle.SetChecked(false)
-	a.updateBridgeControls()
 	// Cloud page defaults: host role, idle, create enabled, join disabled for
 	// host, invite read-only, plaintext warning present.
 	if a.cloud.roleCombo == nil || a.cloud.createBtn == nil || !a.cloud.createBtn.Enabled() ||
@@ -126,6 +123,6 @@ func (a *app) smoke() error {
 	if len(a.latest) != 0 {
 		return fmt.Errorf("过期状态未清除")
 	}
-	fmt.Printf("PASS: %d tabs, injection landing page, Bridge invitations, native invitations, LAN validation, anonymization, demo reset, expiry\n", tabCount)
+	fmt.Printf("PASS: %d tabs, injection landing page, direct NIC settings, cloud controls, native invitations, LAN validation, anonymization, demo reset, expiry\n", tabCount)
 	return nil
 }

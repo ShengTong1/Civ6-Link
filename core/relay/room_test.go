@@ -2,7 +2,7 @@ package relay
 
 import (
 	"bytes"
-	"civlink/core/bridge"
+	"civlink/core/icv6frame"
 	"net/netip"
 	"testing"
 	"time"
@@ -136,7 +136,7 @@ func TestRoutingAndRateLimits(t *testing.T) {
 	guest := requireSession(t, p)
 	p, _ = testHandshake(t, s, Join, host, host.JoinCapability, bAddr, now)
 	other := requireSession(t, p)
-	fragments, _ := bridge.FragmentInner(bridge.InnerKindData, 1, guest.Generation, 1, []byte("ICV6"), FragmentPayload)
+	fragments, _ := icv6frame.FragmentInner(icv6frame.InnerKindData, 1, guest.Generation, 1, []byte("ICV6"), FragmentPayload)
 	key := derive(guest.ResumeCapability, "member/client")
 	send := func(src, dst uint32, seq uint64) []outbound {
 		t.Helper()

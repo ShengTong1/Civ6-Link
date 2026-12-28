@@ -267,7 +267,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 	if err := b.transport.WaitReady(ctx); err != nil {
 		return err
 	}
-	ready := ICRLFrame{Kind: ICRLReady, Generation: b.transport.params.Generation}
+	ready := ICRLFrame{Kind: ICRLReady, Generation: b.transport.Params().Generation}
 	ready.Payload = make([]byte, 8)
 	binary.BigEndian.PutUint32(ready.Payload[0:4], b.localPeer)
 	binary.BigEndian.PutUint32(ready.Payload[4:8], b.hostPeer)
@@ -310,7 +310,7 @@ func (b *Bridge) pumpToDLL(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		f := ICRLFrame{Kind: ICRLData, Channel: d.Channel, Generation: b.transport.params.Generation, Peer: d.SrcPeer}
+		f := ICRLFrame{Kind: ICRLData, Channel: d.Channel, Generation: b.transport.Params().Generation, Peer: d.SrcPeer}
 		f.Payload = d.Payload
 		if err := b.transport.Send(f); err != nil {
 			// Queue full: drop and keep going; the DLL will see gaps.
@@ -329,7 +329,7 @@ func (b *Bridge) pumpPeerGone(ctx context.Context) {
 		case <-b.client.Done():
 			return
 		case peer := <-gone:
-			f := ICRLFrame{Kind: ICRLPeerGone, Generation: b.transport.params.Generation}
+			f := ICRLFrame{Kind: ICRLPeerGone, Generation: b.transport.Params().Generation}
 			f.Payload = make([]byte, 4)
 			binary.BigEndian.PutUint32(f.Payload, peer)
 			_ = b.transport.Send(f)

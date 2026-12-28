@@ -181,7 +181,7 @@ func TestInjectionRefusedWhenChecksumMismatch(t *testing.T) {
 	}
 }
 
-// TestNICPolicyConfig：网卡策略默认 auto 且序列化兼容；pinned 校验地址与网卡。
+// TestNICPolicyConfig：网卡策略默认 auto 并可序列化；pinned 校验地址与网卡。
 func TestNICPolicyConfig(t *testing.T) {
 	// 默认 auto：字段为空、可校验、序列化后不出现 pinned 键。
 	c := DefaultConfig()
@@ -243,7 +243,7 @@ func TestNICPolicyConfig(t *testing.T) {
 	}
 }
 
-// TestCloudConfig：云中继配置构造、校验、序列化与旧配置兼容。
+// TestCloudConfig：云中继配置构造、校验、序列化与默认直连模式。
 func TestCloudConfig(t *testing.T) {
 	p := CloudParams{
 		Role: "host", Pipe: "civlink-abc123", Nonce: strings.Repeat("a", 32),
@@ -280,13 +280,13 @@ func TestCloudConfig(t *testing.T) {
 		t.Fatalf("cloud roundtrip mismatch: %+v", got)
 	}
 
-	// Legacy config (no transport) stays local and valid.
-	legacy := DefaultConfig()
-	if legacy.IsCloud() {
+	// Config without a transport uses direct mode.
+	direct := DefaultConfig()
+	if direct.IsCloud() {
 		t.Fatal("default config must not be cloud")
 	}
-	if err := legacy.Validate(); err != nil {
-		t.Fatalf("legacy config must validate: %v", err)
+	if err := direct.Validate(); err != nil {
+		t.Fatalf("direct config must validate: %v", err)
 	}
 }
 
@@ -295,12 +295,12 @@ func TestCloudConfigRejectsBad(t *testing.T) {
 		return CloudParams{Role: "client", Pipe: "p", Nonce: strings.Repeat("0", 32), Generation: 1, BrokerPID: 1}
 	}
 	cases := map[string]func(*CloudParams){
-		"empty pipe":     func(p *CloudParams) { p.Pipe = "" },
-		"short nonce":    func(p *CloudParams) { p.Nonce = "abc" },
-		"upper nonce":    func(p *CloudParams) { p.Nonce = strings.Repeat("A", 32) },
-		"zero gen":       func(p *CloudParams) { p.Generation = 0 },
-		"zero pid":       func(p *CloudParams) { p.BrokerPID = 0 },
-		"bad role":       func(p *CloudParams) { p.Role = "server" },
+		"empty pipe":  func(p *CloudParams) { p.Pipe = "" },
+		"short nonce": func(p *CloudParams) { p.Nonce = "abc" },
+		"upper nonce": func(p *CloudParams) { p.Nonce = strings.Repeat("A", 32) },
+		"zero gen":    func(p *CloudParams) { p.Generation = 0 },
+		"zero pid":    func(p *CloudParams) { p.BrokerPID = 0 },
+		"bad role":    func(p *CloudParams) { p.Role = "server" },
 	}
 	for name, mut := range cases {
 		p := base()
@@ -358,5 +358,3 @@ func TestPrecheck(t *testing.T) {
 		t.Fatal("invalid config passed precheck")
 	}
 }
-
-

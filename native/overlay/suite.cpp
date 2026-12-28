@@ -1,6 +1,6 @@
 // Network-only subset of xaxys/injciv6 v0.4.1 core_unit/test_core.cpp.
 #include "icv6_util.h"
-#include "injciv6_ipc.h"
+#include "../injciv6/inc/injciv6_ipc.h"
 #include "overlay_engine.h"
 #include "overlay_proto.h"
 

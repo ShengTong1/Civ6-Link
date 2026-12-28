@@ -1,7 +1,7 @@
 package relay
 
 import (
-	"civlink/core/bridge"
+	"civlink/core/icv6frame"
 	"crypto/hmac"
 	"errors"
 	"net"
@@ -113,9 +113,8 @@ func (s *Server) Snapshot() ServerStats {
 	return stats
 }
 
-// HandleUDP is the CVL2 datagram handler for bridge.StartRelayWithProtocol.
-// Calls perform bounded synchronous processing without holding a room lock when writing.
-func (s *Server) HandleUDP(conn *net.UDPConn, raw []byte, from *net.UDPAddr, now time.Time) {
+// handleUDP performs bounded processing without holding the room lock when writing.
+func (s *Server) handleUDP(conn *net.UDPConn, raw []byte, from *net.UDPAddr, now time.Time) {
 	s.mu.Lock()
 	out := s.cleanup(now)
 	out = append(out, s.handle(raw, from.AddrPort(), now)...)
@@ -123,8 +122,8 @@ func (s *Server) HandleUDP(conn *net.UDPConn, raw []byte, from *net.UDPAddr, now
 	s.write(conn, out)
 }
 
-// TickUDP expires rooms and members even when the listener is idle.
-func (s *Server) TickUDP(conn *net.UDPConn, now time.Time) {
+// tickUDP expires rooms and members even when the listener is idle.
+func (s *Server) tickUDP(conn *net.UDPConn, now time.Time) {
 	s.mu.Lock()
 	out := s.cleanup(now)
 	s.mu.Unlock()
@@ -230,7 +229,7 @@ func (s *Server) handle(raw []byte, addr netip.AddrPort, now time.Time) []outbou
 }
 
 func validFragment(body []byte, channel byte) bool {
-	if len(body) < bridge.InnerHdrLen || body[3] != bridge.InnerKindData || body[4] != channel ||
+	if len(body) < icv6frame.InnerHdrLen || body[3] != icv6frame.InnerKindData || body[4] != channel ||
 		be.Uint32(body[10:14]) == 0 || be.Uint32(body[14:18]) == 0 || be.Uint32(body[18:22]) == 0 ||
 		be.Uint16(body[22:24]) > FragmentPayload {
 		return false
@@ -240,7 +239,7 @@ func validFragment(body []byte, channel byte) bool {
 	if step < 128 || uint32(be.Uint16(body[8:10])) != (total+step-1)/step {
 		return false
 	}
-	return bridge.ValidateInnerFragment(body) == nil
+	return icv6frame.ValidateInnerFragment(body) == nil
 }
 
 func validMemberControl(p Packet) bool {

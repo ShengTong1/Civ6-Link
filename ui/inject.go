@@ -55,12 +55,25 @@ func patchStatusText(s *ipc.Snapshot) (string, string) {
 	return prefix + text, peers
 }
 
+func (a *app) updateDirectControls() {
+	if !a.ready {
+		return
+	}
+	p := &a.play
+	idle := !p.injecting
+	p.injectRole.SetEnabled(idle)
+	p.injectPatch.SetEnabled(idle)
+	p.injectNIC.SetEnabled(idle)
+	p.injectHost.SetEnabled(idle && p.injectRole.CurrentIndex() == 0)
+}
+
 // refreshInject checks the game process, the helper files and the DLL state.
 func (a *app) refreshInject() {
 	if !a.ready {
 		return
 	}
 	p := &a.play
+	p.injectNICStatus.SetText(nicStatusText(nil))
 	setStatus := func(line, peers string) {
 		if p.injectStatus != nil {
 			p.injectStatus.SetText(line)
@@ -73,7 +86,7 @@ func (a *app) refreshInject() {
 	if err != nil {
 		p.injectNote.SetText(injectStatusNote(err.Error()))
 		p.injectBtn.SetEnabled(false)
-		p.injectRemove.SetEnabled(p.bridgeSession != nil && !p.injecting)
+		p.injectRemove.SetEnabled(false)
 		setStatus("补丁状态：等待游戏启动后读取", "对端：—")
 		return
 	}
@@ -86,7 +99,7 @@ func (a *app) refreshInject() {
 	if err != nil {
 		p.injectNote.SetText(injectStatusNote(err.Error()))
 		p.injectBtn.SetEnabled(false)
-		p.injectRemove.SetEnabled(p.bridgeSession != nil && !p.injecting)
+		p.injectRemove.SetEnabled(false)
 		setStatus("补丁状态：注入组件校验失败", "对端：—")
 		return
 	}
@@ -96,7 +109,7 @@ func (a *app) refreshInject() {
 	if !elevated {
 		p.injectNote.SetText(adminHint)
 	}
-	p.injectBtn.SetEnabled(!p.injecting && p.bridgeSession == nil && elevated)
+	p.injectBtn.SetEnabled(!p.injecting && elevated)
 	p.injectRemove.SetEnabled(!p.injecting && elevated)
 	if elevated {
 		p.injectNote.SetText(fmt.Sprintf("文明 VI %s · PID %d · 正在读取注入状态…", g.Kind, g.PID))
@@ -121,12 +134,13 @@ func (a *app) refreshInject() {
 				p.injectNote.SetText(fmt.Sprintf("文明 VI %s · PID %d · %s", g.Kind, g.PID, state))
 			}
 			if snapErr != nil || snap == nil {
-				// No live IPC state yet: keep the old behaviour and say so.
-				setStatus("补丁状态：未找到 DLL 状态（未注入或版本过旧）", "对端：等待注入后读取")
+				// The DLL has not published a readable snapshot.
+				setStatus("补丁状态：未读取到 DLL 状态", "对端：等待注入后读取")
 				return
 			}
 			line, peers := patchStatusText(snap)
 			setStatus(line, peers)
+			p.injectNICStatus.SetText(nicStatusText(snap))
 		})
 	}()
 }
@@ -171,14 +185,11 @@ func directInjectConfig(host bool, address string, patch bool) (inject.Config, e
 }
 
 // injectPrecheck runs the shared gates before touching the game: admin rights,
-// game presence, helper checksums and config validity.
+// game presence and helper integrity.
 func (a *app) injectPrecheck() (inject.Game, inject.Tool, error) {
 	p := &a.play
 	if p.injecting {
 		return inject.Game{}, inject.Tool{}, errors.New("正在处理上一次注入操作")
-	}
-	if p.bridgeSession != nil {
-		return inject.Game{}, inject.Tool{}, errors.New("已有 Bridge 会话，请先移除注入")
 	}
 	if !ipc.IsAdmin() {
 		return inject.Game{}, inject.Tool{}, errors.New(adminHint)
@@ -193,11 +204,6 @@ func (a *app) injectPrecheck() (inject.Game, inject.Tool, error) {
 	}
 	if err != nil {
 		return g, tool, err
-	}
-	if !a.bridgeEnabled() {
-		if _, err := a.buildInjectConfig(); err != nil {
-			return g, tool, err
-		}
 	}
 	return g, tool, nil
 }
@@ -215,10 +221,6 @@ func (a *app) doInject() {
 		a.refreshInject()
 		return
 	}
-	if a.bridgeEnabled() {
-		a.doBridgeInject(g, tool)
-		return
-	}
 	cfg, err := a.buildInjectConfig()
 	if err != nil {
 		a.say(err.Error())
@@ -229,7 +231,7 @@ func (a *app) doInject() {
 		return
 	}
 	p.injecting = true
-	a.updateBridgeControls()
+	a.updateDirectControls()
 	p.injectBtn.SetEnabled(false)
 	p.injectRemove.SetEnabled(false)
 	p.injectNote.SetText("正在注入网络组件…")
@@ -239,7 +241,7 @@ func (a *app) doInject() {
 		out, e := inject.Inject(ctx, tool, g.PID)
 		a.post(func() {
 			p.injecting = false
-			a.updateBridgeControls()
+			a.updateDirectControls()
 			if e != nil {
 				a.say("注入失败：" + out)
 				a.refreshInject()
@@ -254,10 +256,6 @@ func (a *app) doInject() {
 func (a *app) doRemove() {
 	p := &a.play
 	if p.injecting {
-		return
-	}
-	if p.bridgeSession != nil {
-		a.stopBridgeInjection()
 		return
 	}
 	if !ipc.IsAdmin() {
@@ -278,7 +276,7 @@ func (a *app) doRemove() {
 		return
 	}
 	p.injecting = true
-	a.updateBridgeControls()
+	a.updateDirectControls()
 	p.injectBtn.SetEnabled(false)
 	p.injectRemove.SetEnabled(false)
 	p.injectNote.SetText("正在移除注入…")
@@ -288,7 +286,7 @@ func (a *app) doRemove() {
 		out, e := inject.Remove(ctx, tool, g.PID)
 		a.post(func() {
 			p.injecting = false
-			a.updateBridgeControls()
+			a.updateDirectControls()
 			if e != nil {
 				a.say("移除失败：" + out)
 				a.refreshInject()

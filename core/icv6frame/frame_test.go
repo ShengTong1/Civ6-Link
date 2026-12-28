@@ -1,4 +1,4 @@
-package bridge
+package icv6frame
 
 import (
 	"bytes"
@@ -14,8 +14,8 @@ func TestFragmentLosslessRoundTripAndSizes(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte((i * 37) & 0xFF)
 	}
-	sizes := []int{0, 1, 127, 1200, 1201, 2399, 2400, 2401, 4112, 4116}
-	steps := []int{DefaultFragPayload, 128, 1352, 900}
+	sizes := []int{0, 1, 127, 1136, 1137, 2271, 2272, 2273, 4112, 4116}
+	steps := []int{DefaultFragPayload, 128, 900}
 	for _, step := range steps {
 		for _, sz := range sizes {
 			r := NewReassembler(time.Second)
@@ -24,11 +24,8 @@ func TestFragmentLosslessRoundTripAndSizes(t *testing.T) {
 				t.Fatalf("step=%d size=%d: %v", step, sz, err)
 			}
 			for _, f := range frames {
-				if len(f) > CVLRMaxPayload {
-					t.Fatalf("inner frame %d exceeds CVLRMaxPayload 1376", len(f))
-				}
-				if _, err := EncodeCVLR(CVLRKindData, 1, 2, 1, 0, f); err != nil {
-					t.Fatalf("frame cannot fit CVLR DATA: %v", err)
+				if len(f) > MaxFrameSize {
+					t.Fatalf("inner frame %d exceeds MaxFrameSize", len(f))
 				}
 			}
 			// Shuffle + inject duplicates: still exactly one complete delivery.
@@ -74,7 +71,7 @@ func TestFragmentRejectsOversizeWithoutTruncation(t *testing.T) {
 			t.Fatalf("oversize payload produced %d fragments (partial truncation!)", len(frames))
 		}
 	}
-	for _, step := range []int{1, 64, CVLRMaxPayload - InnerHdrLen + 1} {
+	for _, step := range []int{1, 64, MaxFrameSize - InnerHdrLen + 1} {
 		if _, err := FragmentInner(InnerKindData, ChannelGame, 1, 1, []byte("abc"), step); err == nil {
 			t.Fatalf("invalid fragStep %d accepted", step)
 		}
@@ -83,8 +80,8 @@ func TestFragmentRejectsOversizeWithoutTruncation(t *testing.T) {
 
 func TestReassemblerMissingFragmentExpiresWithoutPartialDelivery(t *testing.T) {
 	r := NewReassembler(3 * time.Second)
-	payload := bytes.Repeat([]byte{0xAB}, 3000) // 3 fragments at 1200B: 1200, 1200, 600
-	frames, err := FragmentInner(InnerKindData, ChannelGame, 55, 42, payload, 1200)
+	payload := bytes.Repeat([]byte{0xAB}, 3000) // 3 fragments at 1136B: 1136, 1136, 728
+	frames, err := FragmentInner(InnerKindData, ChannelGame, 55, 42, payload, 1136)
 	if err != nil || len(frames) != 3 {
 		t.Fatalf("fragment: n=%d err=%v", len(frames), err)
 	}
@@ -104,7 +101,7 @@ func TestReassemblerMissingFragmentExpiresWithoutPartialDelivery(t *testing.T) {
 }
 
 func TestReassemblerRejectsMalformedAndConflictingFragments(t *testing.T) {
-	frames, _ := FragmentInner(InnerKindData, ChannelGame, 1, 10, bytes.Repeat([]byte{1}, 2000), 1200)
+	frames, _ := FragmentInner(InnerKindData, ChannelGame, 1, 10, bytes.Repeat([]byte{1}, 2000), 1136)
 	r := NewReassembler(time.Second)
 	for _, f := range frames {
 		if _, err := r.Add(2, f); err != nil {
@@ -141,12 +138,12 @@ func TestReassemblerRejectsMalformedAndConflictingFragments(t *testing.T) {
 	}
 
 	// Conflicting metadata for same message key drops assembly.
-	base, _ := FragmentInner(InnerKindData, ChannelGame, 7, 77, bytes.Repeat([]byte{2}, 3000), 1200)
+	base, _ := FragmentInner(InnerKindData, ChannelGame, 7, 77, bytes.Repeat([]byte{2}, 3000), 1136)
 	if _, err := r.Add(5, base[0]); err != nil {
 		t.Fatal(err)
 	}
 	badMeta := append([]byte(nil), base[1]...)
-	binary.BigEndian.PutUint32(badMeta[14:18], 2999) // wrong totalLen vs fragStep? adjust step-aware expected: 3000 -> last 600 vs declared 2999
+	binary.BigEndian.PutUint32(badMeta[14:18], 2999) // wrong totalLen vs fragStep? adjust step-aware expected: 3000 -> last 728 vs declared 2999
 	if _, err := r.Add(5, badMeta); err == nil {
 		t.Fatal("inconsistent totalLen accepted")
 	}
@@ -164,6 +161,6 @@ func TestReassemblerRejectsMalformedAndConflictingFragments(t *testing.T) {
 		t.Fatalf("expected ErrFragmentConflict, got %v", err)
 	}
 	if len(frames) != 2 {
-		t.Fatalf("expected 2 fragments for 2000B at 1200B, got %d", len(frames))
+		t.Fatalf("expected 2 fragments for 2000B at 1136B, got %d", len(frames))
 	}
 }

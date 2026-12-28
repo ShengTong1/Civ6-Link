@@ -1,12 +1,14 @@
 package ui
 
 import (
-	"civlink/core/bridge"
 	"civlink/core/inject"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -25,12 +27,43 @@ type cloudSettings struct {
 }
 
 const (
-	defaultCloudProfile = "default"
-	maxCloudProfileLen  = 63
+	defaultCloudProfile  = "default"
+	defaultCloudEndpoint = "43.155.178.217:34800"
+	maxCloudEndpoint     = 260 // host, optional trailing dot, colon, port
+	maxCloudProfileLen   = 63
 )
 
 func defaultCloudSettings() cloudSettings {
-	return cloudSettings{RelayAddr: bridge.CloudRelayPresetAddr, Profile: defaultCloudProfile}
+	return cloudSettings{RelayAddr: defaultCloudEndpoint, Profile: defaultCloudProfile}
+}
+
+func validCloudEndpoint(value string) bool {
+	host, port, err := net.SplitHostPort(value)
+	if err != nil || host == "" || len(value) > maxCloudEndpoint {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Zone() == "" && !ip.IsUnspecified()
+	}
+	host = strings.TrimSuffix(host, ".")
+	if len(host) > 253 || strings.HasPrefix(value, "[") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // validCloudProfile reports whether p is a lowercase DNS-label-shaped profile ID.
@@ -49,7 +82,7 @@ func validCloudProfile(p string) bool {
 // validate checks the cloud settings. The relay endpoint must be a host:port; the
 // profile must be a lowercase DNS label.
 func (s cloudSettings) validate() error {
-	if !validBridgeEndpoint(s.RelayAddr) {
+	if !validCloudEndpoint(s.RelayAddr) {
 		return errors.New("中继地址须为主机名或 IP 加端口，例如 relay.example.com:34800")
 	}
 	if !validCloudProfile(s.Profile) {
@@ -109,12 +142,9 @@ func readCloudSettings(path string) (cloudSettings, error) {
 	if err != nil {
 		return cloudSettings{}, err
 	}
-	var s cloudSettings
+	s := defaultCloudSettings()
 	if json.Unmarshal(b, &s) != nil || s.validate() != nil {
 		return cloudSettings{}, errors.New("云中继设置无效，请重新填写或恢复默认")
-	}
-	if s.Profile == "" {
-		s.Profile = defaultCloudProfile
 	}
 	return s, nil
 }
