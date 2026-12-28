@@ -1,0 +1,54 @@
+{
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": {
+        "use-common-controls-v6": true,
+        "dpi-awareness": "per monitor v2",
+        "identity": {
+          "name": "CivLink.Desktop",
+          "version": "2.0.3.0"
+        },
+        "description": "CivLink 2.0.3 联机助手",
+        "minimum-os": "win7",
+        "execution-level": "as invoker",
+        "ui-access": false,
+        "auto-elevate": false,
+        "disable-theming": false,
+        "disable-window-filtering": false,
+        "high-resolution-scrolling-aware": false,
+        "ultra-high-resolution-scrolling-aware": false,
+        "long-path-aware": true,
+        "printer-driver-isolation": false,
+        "gdi-scaling": false,
+        "segment-heap": false
+      }
+    }
+  },
+  "RT_VERSION": {
+    "#2": {
+      "0000": {
+        "fixed": {
+          "file_version": "2.0.3.0",
+          "product_version": "2.0.3.0",
+          "flags": ""
+        },
+        "info": {
+          "0409": {
+            "Comments": "CivLink network companion",
+            "CompanyName": "",
+            "FileDescription": "CivLink 2.0.3 联机助手",
+            "FileVersion": "2.0.3.0",
+            "InternalName": "CivLink",
+            "LegalCopyright": "CivLink contributors · upstream © xaxys",
+            "LegalTrademarks": "",
+            "OriginalFilename": "CivLink.exe",
+            "PrivateBuild": "",
+            "ProductName": "CivLink",
+            "ProductVersion": "2.0.3.0",
+            "SpecialBuild": ""
+          }
+        }
+      }
+    }
+  },
+  "RT_GROUP_ICON":{"#1":{"0000":"host.ico"}}}

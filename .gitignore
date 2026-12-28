@@ -1,0 +1,9 @@
+/build/
+/release/
+*.syso
+!rsrc_windows_amd64.syso
+*.exe
+*.test
+*.zip
+*.out
+

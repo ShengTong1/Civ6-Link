@@ -1,0 +1,48 @@
+?   	civlink	[no test files]
+?   	civlink/cmd/lancheck	[no test files]
+--- PASS: TestABA (0.00s)
+ok  	civlink/core/flow	1.179s
+--- PASS: TestPublishedSnapshot (0.08s)
+--- PASS: TestStateLayoutMatchesHeader (0.00s)
+ok  	civlink/core/ipc	1.314s
+--- PASS: TestDelayedContact (0.69s)
+--- PASS: TestReplayExpiryAndRelease (0.51s)
+--- PASS: TestPartialResults (0.00s)
+--- PASS: TestRoute (0.00s)
+--- PASS: TestCode (0.00s)
+--- PASS: TestFrame (0.00s)
+--- PASS: TestRealRoundtrip (0.35s)
+ok  	civlink/core/lan	2.755s
+--- PASS: TestSteamLink (0.00s)
+--- PASS: TestGameCode (0.00s)
+ok  	civlink/core/native	1.093s
+--- PASS: TestDualStackDoesNotMergeEndpoints (0.00s)
+--- PASS: TestSeparateFamilies (0.00s)
+--- PASS: TestGrades (0.00s)
+--- PASS: TestInviteOmitPlainIP (0.00s)
+--- PASS: TestLiveLocalChecks (0.00s)
+--- PASS: TestCancellation (0.00s)
+--- PASS: TestParseHostInput (0.00s)
+--- PASS: TestShareCodeRoundTrip (0.00s)
+--- PASS: TestProbeWire (0.00s)
+--- PASS: TestExtractEchoIP (0.00s)
+--- PASS: TestLocalAddrs (0.01s)
+--- PASS: TestDiagnosisFast (3.00s)
+--- PASS: TestRealDatagramRetryAndRecovery (0.95s)
+--- PASS: TestMismatchedEcho (0.20s)
+--- PASS: TestVirtualRoute (0.00s)
+ok  	civlink/core/netx	6.288s
+--- PASS: TestWindowPrivacyAndReset (0.01s)
+--- PASS: TestRejoin (0.00s)
+--- PASS: TestFourHourSession (0.03s)
+ok  	civlink/core/quality	0.858s
+--- PASS: TestDirected (0.21s)
+ok  	civlink/core/sim	1.538s
+--- PASS: TestDownloadProxy (0.00s)
+--- PASS: TestRPCSelection (0.00s)
+--- PASS: TestWindowsHub (5.52s)
+--- PASS: TestInvitation (0.00s)
+--- PASS: TestCredentialAndFlags (0.00s)
+--- PASS: TestPeerStatus (0.00s)
+ok  	civlink/core/wan	7.127s
+?   	civlink/ui	[no test files]

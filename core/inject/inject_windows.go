@@ -1,0 +1,336 @@
+// Package inject manages the injciv6 v0.4.1 compatible hook DLL from the
+// desktop app: it writes the JSON config next to the game executable and
+// invokes the bundled CivLinkInject.exe helper to load or unload hookdll64.dll.
+package inject
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	ConfigFile = "injciv6-config.json"
+	DLLName    = "hookdll64.dll"
+	ToolName   = "CivLinkInject.exe"
+)
+
+// Hashes are the shipped SHA-256 values, bound by scripts/build-inject.ps1
+// with -ldflags "-X civlink/core/inject.dllSHA=...". An empty value means
+// the build is a development build and must not inject.
+var (
+	dllSHA  string
+	toolSHA string
+)
+
+// SetPinnedHashes binds the expected hashes at build time (ldflags). It keeps
+// the same contract as core/sim.overlaySHA.
+func SetPinnedHashes(dll, tool string) {
+	dllSHA, toolSHA = dll, tool
+}
+
+// maxToolBytes caps how much is read for hashing; both binaries are well
+// under this in release builds.
+const maxToolBytes = 32 << 20
+
+// BinaryHash returns the expected SHA-256 of the named binary. name must be
+// DLLName or ToolName.
+func BinaryHash(name string) (string, bool) {
+	if len(dllSHA) != 64 || len(toolSHA) != 64 {
+		return "", false
+	}
+	switch name {
+	case DLLName:
+		return dllSHA, true
+	case ToolName:
+		return toolSHA, true
+	}
+	return "", false
+}
+
+// VerifyChecksums makes sure the helper files exist and match their expected
+// SHA-256 values before the elevated injector loads them into the game.
+func (t Tool) VerifyChecksums() error {
+	if err := t.Check(); err != nil {
+		return err
+	}
+	for _, file := range []string{t.DLL, t.Injector} {
+		want, ok := BinaryHash(filepath.Base(file))
+		if !ok {
+			return errors.New("此开发构建未绑定注入组件哈希，请使用完整发行包")
+		}
+		f, err := os.Open(file)
+		if err != nil {
+			return fmt.Errorf("无法读取注入组件 %s", filepath.Base(file))
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, io.LimitReader(f, maxToolBytes))
+		f.Close()
+		if copyErr != nil {
+			return fmt.Errorf("无法读取注入组件 %s", filepath.Base(file))
+		}
+		if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), want) {
+			return fmt.Errorf("注入组件 %s 校验失败，已拒绝注入，请重新解压原始发行包", filepath.Base(file))
+		}
+	}
+	return nil
+}
+
+// Config mirrors the injciv6 v0.4.1 JSON schema (icv6_config.cpp).
+type Config struct {
+	Version             int    `json:"version"`
+	Role                string `json:"role"`
+	Mode                string `json:"mode"`
+	HostAddress         string `json:"host_address"`
+	HostPort            uint16 `json:"host_port"`
+	GamePort            uint16 `json:"game_port"`
+	DiscoveryPortBase   uint16 `json:"discovery_port_base"`
+	EnableP2P           bool   `json:"enable_p2p"`
+	EnableEnginePatch   bool   `json:"enable_engine_patch"`
+	VlanBroadcastFanout bool   `json:"vlan_broadcast_fanout"`
+	MtuClamp1200        bool   `json:"mtu_clamp_1200"`
+	LogLevel            int    `json:"log_level"`
+	ConfigSeq           uint32 `json:"config_seq"`
+}
+
+// DefaultConfig returns the defaults used by injciv6 v0.4.1.
+func DefaultConfig() Config {
+	return Config{
+		Version:             2,
+		Role:                "client",
+		Mode:                "auto",
+		HostPort:            62056,
+		GamePort:            62056,
+		DiscoveryPortBase:   62900,
+		EnableP2P:           true,
+		EnableEnginePatch:   true,
+		VlanBroadcastFanout: true,
+		LogLevel:            2,
+	}
+}
+
+// Validate checks the fields that injciv6's parser would reject.
+func (c Config) Validate() error {
+	switch c.Role {
+	case "host", "client":
+	default:
+		return errors.New("身份只能是 host 或 client")
+	}
+	switch c.Mode {
+	case "auto", "ipv6", "ipv4", "vlan_broadcast":
+	default:
+		return errors.New("联机模式无效")
+	}
+	if c.HostPort == 0 || c.GamePort == 0 || c.DiscoveryPortBase == 0 || c.DiscoveryPortBase > 65535-99 {
+		return errors.New("端口配置超出范围")
+	}
+	if c.LogLevel < 0 || c.LogLevel > 3 {
+		return errors.New("日志级别应为 0 到 3")
+	}
+	if len(c.HostAddress) > 255 || strings.ContainsAny(c.HostAddress, "\r\n\t ") {
+		return errors.New("房主地址格式无效")
+	}
+	return nil
+}
+
+// ConfigPath is the same location injciv6 itself uses: the directory of the
+// game executable.
+func ConfigPath(gameExe string) string {
+	return filepath.Join(filepath.Dir(gameExe), ConfigFile)
+}
+
+// WriteConfig writes the config atomically so the DLL's watcher never sees a
+// half-written file.
+func WriteConfig(path string, c Config) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if c.Version == 0 {
+		c.Version = 2
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// ReadConfig loads an existing config on top of the defaults.
+func ReadConfig(path string) (Config, error) {
+	c := DefaultConfig()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return c, err
+	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		return DefaultConfig(), err
+	}
+	return c, nil
+}
+
+// Game identifies the running Civilization VI process.
+type Game struct {
+	PID  uint32
+	Exe  string
+	Kind string // "DX11" or "DX12"
+}
+
+func kindOf(name string) (string, bool) {
+	switch strings.ToLower(name) {
+	case "civilizationvi.exe":
+		return "DX11", true
+	case "civilizationvi_dx12.exe":
+		return "DX12", true
+	}
+	return "", false
+}
+
+var procQueryFullProcessImageNameW = windows.NewLazySystemDLL("kernel32.dll").NewProc("QueryFullProcessImageNameW")
+
+func fullImagePath(pid uint32) (string, error) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]uint16, 1024)
+	n := uint32(len(buf))
+	r, _, e := procQueryFullProcessImageNameW.Call(uintptr(h), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)))
+	if r == 0 {
+		return "", e
+	}
+	return windows.UTF16ToString(buf[:n]), nil
+}
+
+// FindGame locates a single Civilization VI process and its executable path.
+// Multiple instances are rejected so two sessions are never mixed.
+func FindGame() (Game, error) {
+	h, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return Game{}, err
+	}
+	defer windows.CloseHandle(h)
+	var ent windows.ProcessEntry32
+	ent.Size = uint32(unsafe.Sizeof(ent))
+	var found []Game
+	for err = windows.Process32First(h, &ent); err == nil; err = windows.Process32Next(h, &ent) {
+		if kind, ok := kindOf(windows.UTF16ToString(ent.ExeFile[:])); ok {
+			found = append(found, Game{PID: ent.ProcessID, Kind: kind})
+		}
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return Game{}, err
+	}
+	if len(found) == 0 {
+		return Game{}, errors.New("未检测到文明 VI 游戏进程，请先进入游戏主菜单")
+	}
+	if len(found) > 1 {
+		return Game{}, errors.New("存在多个游戏实例，请只保留一局")
+	}
+	g := found[0]
+	exe, serr := fullImagePath(g.PID)
+	if serr != nil {
+		return Game{}, fmt.Errorf("无法读取游戏路径: %w", serr)
+	}
+	g.Exe = exe
+	return g, nil
+}
+
+// Tool holds the helper executables shipped next to CivLink.exe.
+type Tool struct {
+	Injector string
+	DLL      string
+}
+
+// Tools resolves the helper paths next to the current application.
+func Tools(appExe string) Tool {
+	dir := filepath.Dir(appExe)
+	return Tool{Injector: filepath.Join(dir, ToolName), DLL: filepath.Join(dir, DLLName)}
+}
+
+// Check verifies that both helper files exist.
+func (t Tool) Check() error {
+	for _, p := range []string{t.Injector, t.DLL} {
+		if st, err := os.Stat(p); err != nil || st.IsDir() {
+			return fmt.Errorf("缺少注入组件 %s，请完整解压发行包", filepath.Base(p))
+		}
+	}
+	return nil
+}
+
+func runTool(ctx context.Context, tool Tool, args ...string) (string, error) {
+	if err := tool.VerifyChecksums(); err != nil {
+		return "", err
+	}
+	sub, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(sub, tool.Injector, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	text := strings.TrimSpace(string(out))
+	if err != nil {
+		if text == "" {
+			text = err.Error()
+		}
+		return text, errors.New(text)
+	}
+	return text, nil
+}
+
+func pidArg(pid uint32) string { return strconv.FormatUint(uint64(pid), 10) }
+
+// Status reports whether hookdll64.dll is loaded in the target process.
+func Status(ctx context.Context, tool Tool, pid uint32) (bool, error) {
+	out, err := runTool(ctx, tool, "status", pidArg(pid), tool.DLL)
+	if err != nil {
+		return false, err
+	}
+	return strings.HasPrefix(out, "LOADED"), nil
+}
+
+// Inject loads hookdll64.dll into pid.
+func Inject(ctx context.Context, tool Tool, pid uint32) (string, error) {
+	out, err := runTool(ctx, tool, "inject", pidArg(pid), tool.DLL)
+	if err != nil {
+		return out, err
+	}
+	if !strings.HasPrefix(out, "INJECT OK") {
+		return out, errors.New("注入未确认: " + out)
+	}
+	return out, nil
+}
+
+// Remove asks the DLL to shut down cleanly and unloads it.
+func Remove(ctx context.Context, tool Tool, pid uint32) (string, error) {
+	out, err := runTool(ctx, tool, "remove", pidArg(pid), tool.DLL)
+	if err != nil {
+		return out, err
+	}
+	if !strings.HasPrefix(out, "REMOVE OK") {
+		return out, errors.New("移除未确认: " + out)
+	}
+	return out, nil
+}
