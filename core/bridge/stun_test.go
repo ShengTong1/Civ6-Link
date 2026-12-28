@@ -38,8 +38,8 @@ func TestSTUNCodecIPv4AndIPv6(t *testing.T) {
 	}
 }
 
-func TestLocalSTUNServerOverUDP(t *testing.T) {
-	srv, err := StartLocalSTUN("127.0.0.1:0")
+func TestSTUNServerOverUDP(t *testing.T) {
+	srv, err := StartSTUN("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

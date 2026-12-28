@@ -139,7 +139,7 @@ func Run(opts Options) (Report, error) {
 		opts.Token = 0xC1B10000_00000000 | uint64(nonceSeed)
 	}
 
-	stun, err := bridge.StartLocalSTUN("127.0.0.1:0")
+	stun, err := bridge.StartSTUN("127.0.0.1:0")
 	if err != nil {
 		return r, fmt.Errorf("start local STUN: %w", err)
 	}
@@ -151,7 +151,7 @@ func Run(opts Options) (Report, error) {
 	if ra, rerr := net.ResolveUDPAddr("udp", relayBind); rerr != nil || ra.IP == nil || !ra.IP.IsLoopback() {
 		return r, errors.New("simlab LocalRelayBind must be a loopback ip:port (never external)")
 	}
-	relay, err := bridge.StartLocalRelay(relayBind, opts.Token)
+	relay, err := bridge.StartRelay(relayBind, opts.Token)
 	if err != nil {
 		return r, fmt.Errorf("start local relay: %w", err)
 	}
