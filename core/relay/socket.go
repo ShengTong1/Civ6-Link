@@ -12,6 +12,7 @@ type clientSocket struct {
 	*net.UDPConn
 	remote netip.AddrPort
 	read   func([]byte) (int, *net.UDPAddr, error)
+	write  func([]byte) (int, error)
 }
 
 func openSocket(ctx context.Context, cfg ClientConfig) (*clientSocket, error) {
@@ -54,7 +55,9 @@ func openSocket(ctx context.Context, cfg ClientConfig) (*clientSocket, error) {
 		}
 		conn, bindErr := net.ListenUDP(family, nil)
 		if bindErr == nil {
-			return &clientSocket{conn, remote, conn.ReadFromUDP}, nil
+			return &clientSocket{conn, remote, conn.ReadFromUDP, func(buf []byte) (int, error) {
+				return conn.WriteToUDPAddrPort(buf, remote)
+			}}, nil
 		}
 		err = bindErr
 	}
@@ -69,5 +72,8 @@ func openPinned(ctx context.Context, family string, remote netip.AddrPort, nic *
 	if err != nil {
 		return nil, err
 	}
-	return &clientSocket{p.Conn(), remote, p.ReadFromPinned}, nil
+	to := net.UDPAddrFromAddrPort(remote)
+	return &clientSocket{p.Conn(), remote, p.ReadFromPinned, func(buf []byte) (int, error) {
+		return p.WriteToPinned(buf, to)
+	}}, nil
 }

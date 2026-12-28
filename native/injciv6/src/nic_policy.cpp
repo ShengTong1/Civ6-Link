@@ -324,8 +324,8 @@ bool ConfigureManagedSocket(SOCKET s, int family, const ResolvedNIC &nic, std::s
         return false;
     }
     if (family == 4) {
-        if (!nic.has_ipv4) {
-            err = "所选网卡没有 IPv4 地址";
+        if (!nic.has_ipv4 || nic.if_index4 == 0) {
+            err = "所选网卡没有可用 IPv4 地址或接口索引";
             return false;
         }
         /* IP_UNICAST_IF requires the ifIndex in NETWORK byte order. */
@@ -340,8 +340,8 @@ bool ConfigureManagedSocket(SOCKET s, int family, const ResolvedNIC &nic, std::s
             return false;
         }
     } else if (family == 6) {
-        if (!nic.has_ipv6) {
-            err = "所选网卡没有 IPv6 地址";
+        if (!nic.has_ipv6 || nic.if_index6 == 0) {
+            err = "所选网卡没有可用 IPv6 地址或接口索引";
             return false;
         }
         /* IPV6_UNICAST_IF requires the ifIndex in HOST byte order. */
@@ -384,8 +384,76 @@ bool ReadBackUnicastIf(SOCKET s, int family, uint32_t &if_index) {
 
 /* ---- send ---- */
 
+static bool prefix_matches(const uint8_t *address, const uint8_t *prefix, unsigned bits) {
+    const unsigned bytes = bits / 8;
+    const unsigned remaining = bits % 8;
+    if (memcmp(address, prefix, bytes) != 0) return false;
+    if (remaining == 0) return true;
+    const unsigned mask = 0xffu << (8 - remaining);
+    return ((address[bytes] ^ prefix[bytes]) & mask) == 0;
+}
+
+static bool pinned_route_matches(SOCKADDR_INET &dest, uint32_t index) {
+    const bool v4 = dest.si_family == AF_INET;
+    const uint8_t *address = v4 ? (const uint8_t *)&dest.Ipv4.sin_addr : dest.Ipv6.sin6_addr.u.Byte;
+    const bool group = v4 ? ((address[0] & 0xf0) == 0xe0 || dest.Ipv4.sin_addr.s_addr == INADDR_BROADCAST)
+                          : IN6_IS_ADDR_MULTICAST(&dest.Ipv6.sin6_addr);
+    if (!group) {
+        DWORD best = 0;
+        if (GetBestInterfaceEx((sockaddr *)&dest, &best) != NO_ERROR || best != index) return false;
+    }
+
+    // An unreachable on-link peer can make the best-interface lookup return a
+    // less specific route. Reject that fallback even if it uses the selected NIC.
+    PMIB_IPFORWARD_TABLE2 table = NULL;
+    if (GetIpForwardTable2(dest.si_family, &table) != NO_ERROR) return false;
+    int longest = -1, selected = -1;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const MIB_IPFORWARD_ROW2 &row = table->Table[i];
+        const SOCKADDR_INET &prefix = row.DestinationPrefix.Prefix;
+        const int bits = row.DestinationPrefix.PrefixLength;
+        if (prefix.si_family != dest.si_family || bits > (v4 ? 32 : 128)) continue;
+        const uint8_t *bytes = v4 ? (const uint8_t *)&prefix.Ipv4.sin_addr : prefix.Ipv6.sin6_addr.u.Byte;
+        if (!prefix_matches(address, bytes, bits)) continue;
+        if (bits > longest) longest = bits;
+        if (row.InterfaceIndex == index && bits > selected) selected = bits;
+    }
+    FreeMibTable(table);
+    return selected >= 0 && selected == longest;
+}
+
 int SendPinned(SOCKET s, int family, const ResolvedNIC &nic, const sockaddr *to, int tolen, const uint8_t *data,
                int len) {
+    SOCKADDR_INET dest = {};
+    uint32_t index;
+    if (nic.valid && to && family == 4 && tolen >= (int)sizeof(sockaddr_in) && to->sa_family == AF_INET &&
+        nic.has_ipv4 && nic.if_index4 != 0 && ((const sockaddr_in *)to)->sin_addr.s_addr != INADDR_ANY) {
+        dest.Ipv4 = *(const sockaddr_in *)to;
+        index = nic.if_index4;
+        tolen = sizeof(dest.Ipv4);
+    } else if (nic.valid && to && family == 6 && tolen >= (int)sizeof(sockaddr_in6) && to->sa_family == AF_INET6 &&
+               nic.has_ipv6 && nic.if_index6 != 0) {
+        dest.Ipv6 = *(const sockaddr_in6 *)to;
+        index = nic.if_index6;
+        tolen = sizeof(dest.Ipv6);
+        if (IN6_IS_ADDR_V4MAPPED(&dest.Ipv6.sin6_addr) || IN6_IS_ADDR_UNSPECIFIED(&dest.Ipv6.sin6_addr)) {
+            WSASetLastError(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
+        if (dest.Ipv6.sin6_scope_id != 0 && dest.Ipv6.sin6_scope_id != index) {
+            WSASetLastError(WSAENETUNREACH);
+            return SOCKET_ERROR;
+        }
+        if (IN6_IS_ADDR_LINKLOCAL(&dest.Ipv6.sin6_addr) || IN6_IS_ADDR_MC_LINKLOCAL(&dest.Ipv6.sin6_addr) ||
+            IN6_IS_ADDR_MC_NODELOCAL(&dest.Ipv6.sin6_addr)) dest.Ipv6.sin6_scope_id = index;
+    } else {
+        WSASetLastError(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    if (!pinned_route_matches(dest, index)) {
+        WSASetLastError(WSAENETUNREACH);
+        return SOCKET_ERROR;
+    }
     load_extensions();
     if (!g_wsasendmsg) {
         WSASetLastError(WSAEOPNOTSUPP);
@@ -406,18 +474,12 @@ int SendPinned(SOCKET s, int family, const ResolvedNIC &nic, const sockaddr *to,
 
     WSAMSG msg;
     memset(&msg, 0, sizeof(msg));
-    msg.name = (LPSOCKADDR)to;
+    msg.name = (LPSOCKADDR)&dest;
     msg.namelen = tolen;
     msg.lpBuffers = &buf;
     msg.dwBufferCount = 1;
 
     if (family == 4) {
-        if (!nic.has_ipv4) {
-            WSASetLastError(WSAEINVAL);
-            return SOCKET_ERROR;
-        }
-        WSACMSGHDR *c = WSA_CMSG_FIRSTHDR(&msg);
-        (void)c;
         msg.Control.buf = ctrl.raw;
         msg.Control.len = (ULONG)WSA_CMSG_SPACE(sizeof(IN_PKTINFO));
         WSACMSGHDR *h = (WSACMSGHDR *)ctrl.raw;
@@ -428,11 +490,7 @@ int SendPinned(SOCKET s, int family, const ResolvedNIC &nic, const sockaddr *to,
         memset(pi, 0, sizeof(*pi));
         pi->ipi_addr.S_un.S_addr = nic.ipv4; /* exact source */
         pi->ipi_ifindex = nic.if_index4;
-    } else if (family == 6) {
-        if (!nic.has_ipv6) {
-            WSASetLastError(WSAEINVAL);
-            return SOCKET_ERROR;
-        }
+    } else {
         msg.Control.buf = ctrl.raw;
         msg.Control.len = (ULONG)WSA_CMSG_SPACE(sizeof(IN6_PKTINFO));
         WSACMSGHDR *h = (WSACMSGHDR *)ctrl.raw;
@@ -443,9 +501,6 @@ int SendPinned(SOCKET s, int family, const ResolvedNIC &nic, const sockaddr *to,
         memset(pi, 0, sizeof(*pi));
         memcpy(&pi->ipi6_addr, nic.ipv6, 16);
         pi->ipi6_ifindex = nic.if_index6;
-    } else {
-        WSASetLastError(WSAEINVAL);
-        return SOCKET_ERROR;
     }
 
     DWORD sent = 0;
@@ -489,12 +544,14 @@ int RecvWithPktInfo(SOCKET s, int family, uint8_t *buf, int buflen, sockaddr *fr
     if (fromlen) *fromlen = (int)msg.namelen;
 
     for (WSACMSGHDR *h = WSA_CMSG_FIRSTHDR(&msg); h != NULL; h = WSA_CMSG_NXTHDR(&msg, h)) {
-        if (family == 4 && h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_PKTINFO) {
+        if (family == 4 && h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_PKTINFO &&
+            h->cmsg_len >= WSA_CMSG_LEN(sizeof(IN_PKTINFO))) {
             IN_PKTINFO *pi = (IN_PKTINFO *)WSA_CMSG_DATA(h);
             meta.has_pktinfo = true;
             meta.if_index = pi->ipi_ifindex;
             memcpy(meta.local_dst, &pi->ipi_addr.S_un.S_addr, 4);
-        } else if (family == 6 && h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_PKTINFO) {
+        } else if (family == 6 && h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_PKTINFO &&
+                   h->cmsg_len >= WSA_CMSG_LEN(sizeof(IN6_PKTINFO))) {
             IN6_PKTINFO *pi = (IN6_PKTINFO *)WSA_CMSG_DATA(h);
             meta.has_pktinfo = true;
             meta.if_index = pi->ipi6_ifindex;
@@ -509,7 +566,7 @@ bool MetaMatches(const ResolvedNIC &nic, int family, const RecvMeta &meta) {
     if (!meta.has_pktinfo) return false; /* missing metadata -> never trust */
     if (family == 4) {
         uint32_t want_idx = nic.if_index4;
-        if (meta.if_index != 0 && want_idx != 0 && meta.if_index != want_idx) return false;
+        if (want_idx == 0 || meta.if_index != want_idx) return false;
         uint32_t dst_be;
         memcpy(&dst_be, meta.local_dst, 4);
         /* allow limited broadcast 255.255.255.255 and directed broadcast */
@@ -525,7 +582,7 @@ bool MetaMatches(const ResolvedNIC &nic, int family, const RecvMeta &meta) {
     }
     if (family == 6) {
         uint32_t want_idx = nic.if_index6;
-        if (meta.if_index != 0 && want_idx != 0 && meta.if_index != want_idx) return false;
+        if (want_idx == 0 || meta.if_index != want_idx) return false;
         if (nic.has_ipv6 && memcmp(meta.local_dst, nic.ipv6, 16) == 0) return true;
         /* IPv6 multicast (ff00::/8) allowed */
         if (meta.local_dst[0] == 0xff) return true;
