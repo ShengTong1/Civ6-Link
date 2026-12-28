@@ -27,6 +27,11 @@ struct Config {
     uint32_t config_seq = 0;
     bool debug_drop_direct = false;
     bool debug_block_p2p = false;
+    /* NIC policy: default auto (no constraint, backward compatible). */
+    std::string nic_policy;     /* "auto" | "pinned" (empty = auto) */
+    std::string nic_adapter_id; /* interface GUID for pinned mode */
+    std::string nic_ipv4;       /* optional explicit IPv4 source */
+    std::string nic_ipv6;       /* optional explicit IPv6 source (may carry %zone) */
 };
 
 enum ConfigSource { CFG_DEFAULT = 0, CFG_JSON = 1, CFG_LEGACY = 2 };

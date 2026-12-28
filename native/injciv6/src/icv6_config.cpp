@@ -188,6 +188,11 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
     r.i++;
     Config c = out;
     c.bridge_discovery_base = 0; /* omission also disables Bridge discovery on reload */
+    /* NIC policy fields default to auto/empty when omitted on reload. */
+    c.nic_policy.clear();
+    c.nic_adapter_id.clear();
+    c.nic_ipv4.clear();
+    c.nic_ipv6.clear();
     bool first = true;
     for (;;) {
         r.ws();
@@ -256,6 +261,23 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
             if (k == JsonReader::K_NUM && nv >= 0) c.config_seq = (uint32_t)nv;
         } else if (key == "debug_drop_direct") want_bool(c.debug_drop_direct);
         else if (key == "debug_block_p2p") want_bool(c.debug_block_p2p);
+        else if (key == "nic_policy") {
+            if (k == JsonReader::K_STR) c.nic_policy = sv;
+            else if (k == JsonReader::K_NULL) c.nic_policy.clear();
+            else err = "nic_policy expects a string";
+        } else if (key == "nic_adapter_id") {
+            if (k == JsonReader::K_STR) c.nic_adapter_id = sv;
+            else if (k == JsonReader::K_NULL) c.nic_adapter_id.clear();
+            else err = "nic_adapter_id expects a string";
+        } else if (key == "nic_ipv4") {
+            if (k == JsonReader::K_STR) c.nic_ipv4 = sv;
+            else if (k == JsonReader::K_NULL) c.nic_ipv4.clear();
+            else err = "nic_ipv4 expects a string";
+        } else if (key == "nic_ipv6") {
+            if (k == JsonReader::K_STR) c.nic_ipv6 = sv;
+            else if (k == JsonReader::K_NULL) c.nic_ipv6.clear();
+            else err = "nic_ipv6 expects a string";
+        }
         /* unknown keys ignored for forward compatibility */
         if (!err.empty()) return false;
     }

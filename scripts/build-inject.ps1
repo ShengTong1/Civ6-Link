@@ -40,7 +40,8 @@ try {
         'native/injciv6/src/icv6_config.cpp',
         'native/injciv6/src/icv6_ipc.cpp',
         'native/injciv6/src/overlay_engine.cpp',
-        'native/injciv6/src/enginepatch.cpp'
+        'native/injciv6/src/enginepatch.cpp',
+        'native/injciv6/src/nic_policy.cpp'
     )
     $dllobjs=@()
     foreach($s in $dllsrc){

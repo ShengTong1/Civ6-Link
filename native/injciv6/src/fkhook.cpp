@@ -26,6 +26,7 @@
 #include "icv6_ipc.h"
 #include "icv6_log.h"
 #include "icv6_util.h"
+#include "nic_policy.h"
 #include "overlay_engine.h"
 #include "platform.h"
 
@@ -135,6 +136,18 @@ static std::atomic<uint64_t> g_unmanaged_drops{0};
 static int g_game_kind = ICV6_GAME_UNKNOWN;
 static std::wstring g_log_path;
 
+/* NIC policy (guarded by g_cfg_cs). g_nic_pinned is true only when a pinned
+ * policy resolved successfully; g_nic_failed is true when a pinned policy was
+ * requested but could not be resolved (managed channels must stop, no fallback). */
+static NICPolicy g_nic_policy;
+static ResolvedNIC g_resolved_nic;
+static bool g_nic_pinned = false;
+static bool g_nic_failed = false;
+static std::string g_nic_error;
+static std::atomic<uint64_t> g_nic_drops{0};    /* datagrams dropped by ingress/dest filter */
+static std::atomic<uint64_t> g_nic_send_fail{0}; /* pinned send failures */
+static std::atomic<uint64_t> g_nic_no_meta{0};   /* datagrams dropped for missing pktinfo */
+
 struct InflightGuard {
     InflightGuard() { g_inflight.fetch_add(1, std::memory_order_acq_rel); }
     ~InflightGuard() { g_inflight.fetch_sub(1, std::memory_order_acq_rel); }
@@ -172,6 +185,37 @@ static void disable_connreset(SOCKET s) {
     BOOL off = FALSE;
     DWORD ret = 0;
     WSAIoctl(s, SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0, &ret, NULL, NULL);
+}
+
+/* ---- NIC policy helpers ---- */
+
+/* Snapshot the pinned state (thread-safe). Returns true when pinned is active. */
+static bool nic_pinned_active(ResolvedNIC &out) {
+    CsGuard g(g_cfg_cs);
+    if (g_nic_pinned) {
+        out = g_resolved_nic;
+        return true;
+    }
+    return false;
+}
+
+/* True when a pinned policy was requested but failed to resolve. */
+static bool nic_pinned_failed() {
+    CsGuard g(g_cfg_cs);
+    return g_nic_failed;
+}
+
+/* Send one datagram honoring the NIC policy. In auto mode this is exactly the
+ * legacy o_sendto path. In pinned mode it uses WSASendMsg with pktinfo for the
+ * exact source/interface; a failure is counted and reported (never falls back). */
+static int nic_send(SOCKET s, int family, const sockaddr *to, int tolen, const uint8_t *data, int len) {
+    ResolvedNIC nic;
+    if (nic_pinned_active(nic)) {
+        int r = SendPinned(s, family, nic, to, tolen, data, len);
+        if (r == SOCKET_ERROR) g_nic_send_fail.fetch_add(1);
+        return r;
+    }
+    return o_sendto(s, (const char *)data, len, 0, to, tolen);
 }
 
 static uint16_t local_port_of(SOCKET s) {
@@ -265,7 +309,7 @@ public:
         if (sock == INVALID_SOCKET) return false;
         sockaddr_storage ss;
         int sl = to.to_sockaddr(&ss);
-        int r = o_sendto(sock, (const char *)data, len, 0, (sockaddr *)&ss, sl);
+        int r = nic_send(sock, to.family == 2 ? 6 : 4, (sockaddr *)&ss, sl, data, len);
         if (r == SOCKET_ERROR) {
             int e = WSAGetLastError();
             if (e != WSAEWOULDBLOCK) {
@@ -299,16 +343,43 @@ static HookIO g_io;
 static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
     MSPtr existing = lookup_sock(s);
     if (existing) return existing;
+    /* Pinned policy that failed to resolve: stop the managed channel entirely
+     * rather than sending on an arbitrary adapter. */
+    if (nic_pinned_failed()) {
+        ResolvedNIC dummy;
+        (void)dummy;
+        LOGE("hook: NIC pinned policy unresolved, not managing socket %llu (port %u)",
+             (unsigned long long)s, port);
+        return MSPtr();
+    }
     MSPtr ms = std::make_shared<ManagedSocket>();
     ms->s = s;
     ms->kind = kind;
     ms->port = port;
     disable_connreset(s);
+    /* Apply the pinned NIC to the game socket before use. */
+    ResolvedNIC nic;
+    if (nic_pinned_active(nic)) {
+        std::string err;
+        if (!ConfigureManagedSocket(s, 4, nic, err)) {
+            LOGE("hook: configure game socket %llu for pinned NIC failed: %s", (unsigned long long)s, err.c_str());
+            g_nic_send_fail.fetch_add(1);
+            return MSPtr();
+        }
+    }
     if (kind == CHAN_GAME || kind == CHAN_LOBBY_HOST) {
         SOCKET s6 = create_companion_v6(port, kind == CHAN_GAME && g_role.load() == ICV6_ROLE_CLIENT);
         if (s6 == INVALID_SOCKET)
             LOGE("hook: IPv6 companion for port %u unavailable (error %d), IPv6 peers cannot reach this socket", port,
                  WSAGetLastError());
+        else if (nic_pinned_active(nic)) {
+            std::string err;
+            if (!ConfigureManagedSocket(s6, 6, nic, err)) {
+                LOGE("hook: configure IPv6 companion for pinned NIC failed: %s", err.c_str());
+                o_closesocket(s6);
+                s6 = INVALID_SOCKET;
+            }
+        }
         ms->s6 = s6;
     }
     {
@@ -499,6 +570,16 @@ static int WINAPI d_bind(SOCKET s, const sockaddr *addr, int addrlen) {
 static int WINAPI d_sendto(SOCKET s, const char *buf, int len, int flags, const sockaddr *to, int tolen) {
     InflightGuard ig;
     if (g_hooks_on && buf && len >= 0 && route_send(s, to, tolen, (const uint8_t *)buf, len)) return len;
+    /* Passthrough on a managed socket under a pinned NIC must still honor the
+     * policy (e.g. native broadcast), otherwise it would bypass the pin. */
+    if (g_hooks_on && buf && len >= 0 && to && tolen >= (int)sizeof(sockaddr_in) && lookup_sock(s)) {
+        ResolvedNIC nic;
+        if (nic_pinned_active(nic)) {
+            int r = nic_send(s, 4, to, tolen, (const uint8_t *)buf, len);
+            if (r != SOCKET_ERROR) return len;
+            return SOCKET_ERROR;
+        }
+    }
     return o_sendto(s, buf, len, flags, to, tolen);
 }
 
@@ -530,6 +611,19 @@ static int WINAPI d_wsasendto(SOCKET s, LPWSABUF bufs, DWORD nbufs, LPDWORD sent
         if (sent) *sent = (DWORD)total;
         if (ov || routine) complete_overlapped(ov, routine, (DWORD)total, 0);
         return 0;
+    }
+    /* Passthrough on a managed socket under a pinned NIC must honor the policy. */
+    if (lookup_sock(s)) {
+        ResolvedNIC nic;
+        if (nic_pinned_active(nic)) {
+            int r = nic_send(s, 4, to, tolen, flat, (int)total);
+            if (r != SOCKET_ERROR) {
+                if (sent) *sent = (DWORD)total;
+                if (ov || routine) complete_overlapped(ov, routine, (DWORD)total, 0);
+                return 0;
+            }
+            return SOCKET_ERROR;
+        }
     }
     return o_wsasendto(s, bufs, nbufs, sent, flags, to, tolen, ov, routine);
 }
@@ -879,6 +973,15 @@ static bool resolve_host(const Config &c, std::vector<Endpoint> &out, std::strin
 
 static std::vector<uint32_t> enumerate_broadcasts() {
     std::vector<uint32_t> out;
+    /* Pinned NIC: only the selected prefix's directed broadcast. If the pinned
+     * prefix cannot produce a directed broadcast, discovery degrades to the
+     * selected-address unicast only (documented降级). */
+    ResolvedNIC nic;
+    if (nic_pinned_active(nic)) {
+        uint32_t b = 0;
+        if (PinnedDirectedBroadcast(nic, b)) out.push_back(b);
+        return out;
+    }
     ULONG sz = 16 * 1024;
     std::vector<uint8_t> buf;
     ULONG r = ERROR_BUFFER_OVERFLOW;
@@ -953,6 +1056,25 @@ static void reload_config(bool is_reload) {
     bool is_name = false;
     bool rok = resolve_host(c, hosts, rerr, is_name);
     if (!rok) LOGE("config: %s", rerr.c_str());
+
+    /* Resolve the NIC policy. auto -> no constraint. pinned -> strict; a
+     * resolution failure stops managed channels (no silent fallback). */
+    NICPolicy nic_pol = MakeNICPolicy(c.nic_policy, c.nic_adapter_id, c.nic_ipv4, c.nic_ipv6);
+    ResolvedNIC resolved;
+    bool nic_pinned = false, nic_failed = false;
+    std::string nic_err;
+    if (nic_pol.mode == NIC_PINNED) {
+        resolved = ResolvePinnedNIC(nic_pol);
+        if (resolved.valid) {
+            nic_pinned = true;
+            LOGI("config: NIC pinned -> %s", ResolvedNICSummary(resolved).c_str());
+        } else {
+            nic_failed = true;
+            nic_err = resolved.error;
+            LOGE("config: NIC pinned policy failed: %s (managed channels will stop)", nic_err.c_str());
+        }
+    }
+
     std::vector<uint32_t> bcast;
     {
         CsGuard g(g_cfg_cs);
@@ -966,7 +1088,16 @@ static void reload_config(bool is_reload) {
         g_config_error = cfg_err;
         g_resolve_failed = !rok;
         g_host_is_name = is_name;
-        g_last_error = cfg_err ? ("配置文件错误: " + err) : (!rok ? rerr : std::string());
+        g_nic_policy = nic_pol;
+        g_resolved_nic = resolved;
+        g_nic_pinned = nic_pinned;
+        g_nic_failed = nic_failed;
+        g_nic_error = nic_err;
+        if (nic_failed) {
+            g_last_error = "网卡固定失败: " + nic_err;
+        } else {
+            g_last_error = cfg_err ? ("配置文件错误: " + err) : (!rok ? rerr : std::string());
+        }
         if (is_reload) g_reload_count++;
     }
     g_role = c.role;
@@ -1128,15 +1259,16 @@ static void worker_poll_once(uint8_t *buf, size_t bufsz) {
     struct Entry {
         SOCKET sock;
         int chan;
+        int family; /* 4 for the game socket, 6 for the IPv6 companion */
     };
     std::vector<Entry> socks;
     CsGuard pg(g_poll_cs);
     {
         SrwShared g(&g_reg_lock);
         for (auto &kv : g_by_chan) {
-            socks.push_back({kv.second->s, kv.first});
+            socks.push_back({kv.second->s, kv.first, 4});
             SOCKET s6 = kv.second->s6.load();
-            if (s6 != INVALID_SOCKET) socks.push_back({s6, kv.first});
+            if (s6 != INVALID_SOCKET) socks.push_back({s6, kv.first, 6});
         }
     }
     if (socks.empty()) return;
@@ -1160,7 +1292,26 @@ static void worker_poll_once(uint8_t *buf, size_t bufsz) {
         if (!ready) continue;
         sockaddr_storage ss;
         int sl = sizeof(ss);
-        int n = o_recvfrom(e.sock, (char *)buf, (int)bufsz, 0, (sockaddr *)&ss, &sl);
+        int n;
+        ResolvedNIC nic;
+        bool pinned = nic_pinned_active(nic);
+        if (pinned) {
+            /* Pinned: receive with pktinfo and filter by ingress ifIndex + local dest. */
+            RecvMeta meta;
+            n = RecvWithPktInfo(e.sock, e.family, buf, (int)bufsz, (sockaddr *)&ss, &sl, meta);
+            if (n != SOCKET_ERROR) {
+                if (!meta.has_pktinfo) {
+                    g_nic_no_meta.fetch_add(1);
+                    continue;
+                }
+                if (!MetaMatches(nic, e.family, meta)) {
+                    g_nic_drops.fetch_add(1);
+                    continue;
+                }
+            }
+        } else {
+            n = o_recvfrom(e.sock, (char *)buf, (int)bufsz, 0, (sockaddr *)&ss, &sl);
+        }
         if (n == SOCKET_ERROR) {
             int err = WSAGetLastError();
             if (err != WSAECONNRESET && err != WSAEWOULDBLOCK && err != WSAEMSGSIZE && err != WSAENOTSOCK) {
