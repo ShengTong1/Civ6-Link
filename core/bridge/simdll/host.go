@@ -94,8 +94,8 @@ func NewSimHost(discCount int, enableP2P bool, autoDiscovery bool, roomTag strin
 	}
 	h.wg.Add(1 + len(h.lobbyConn))
 	go h.gameLoop()
-	for i, lc := range h.lobbyConn {
-		go h.lobbyLoop(lc, i)
+	for _, lc := range h.lobbyConn {
+		go h.lobbyLoop(lc)
 	}
 	return h, nil
 }
@@ -150,7 +150,7 @@ func (h *SimHost) gameLoop() {
 	}
 }
 
-func (h *SimHost) lobbyLoop(lc *net.UDPConn, idx int) {
+func (h *SimHost) lobbyLoop(lc *net.UDPConn) {
 	defer h.wg.Done()
 	buf := make([]byte, 65536)
 	for {
@@ -485,6 +485,8 @@ func (h *SimHost) onLobbyReceive(lc *net.UDPConn, from *net.UDPAddr, p []byte) {
 			put32(b[8:12], HostVIP)
 			put16(b[12:14], h.GamePort())
 			copy(b[16:], respRaw)
+			// Reply from the receiving discovery socket to the Host Bridge's
+			// per-guest endpoint; advertise the native game port.
 			_, _ = lc.WriteToUDP(b, from)
 		}
 		return

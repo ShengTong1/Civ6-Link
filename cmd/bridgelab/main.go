@@ -29,22 +29,21 @@ func main() {
 	verbose := flag.Bool("v", true, "print per-check assertion lines")
 	flag.Parse()
 
+	if *dataPort > 65535 || *discPort > 65535 || *relayPort > 65535 {
+		fatalf("port flag out of range")
+	}
+	if err := bridge.ValidateGuestBridgePorts(uint16(*dataPort), uint16(*discPort)); err != nil {
+		fatalf("invalid Bridge loopback ports: %v", err)
+	}
 	if *printConfig {
 		out := map[string]bridge.DLLConfig{
-			"guest_bridge":     bridge.GuestBridgeDLLConfig(uint16(*dataPort)),
+			"guest_bridge":     bridge.GuestBridgeDLLConfigForPorts(uint16(*dataPort), uint16(*discPort)),
 			"host_bridge":      bridge.HostBridgeDLLConfig(),
 			"cl2_vlan_overlay": bridge.VLANBroadcastOverlayDLLConfig(bridge.CL2HubIP),
 		}
 		b, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(b))
 		return
-	}
-
-	if *dataPort > 65535 || *discPort > 65535 || *relayPort > 65535 {
-		fatalf("port flag out of range")
-	}
-	if err := bridge.ValidateGuestBridgePorts(uint16(*dataPort), uint16(*discPort)); err != nil {
-		fatalf("invalid Bridge loopback ports: %v", err)
 	}
 	relayBind := fmt.Sprintf("127.0.0.1:%d", *relayPort)
 	// Refuse non-loopback relay binds (relayPort is numeric port only, host fixed 127.0.0.1).

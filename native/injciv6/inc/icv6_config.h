@@ -8,6 +8,8 @@
 
 namespace icv6 {
 
+constexpr int kBridgeDiscoveryPortCount = 4; /* Guest Bridge discovery channels */
+
 struct Config {
     int version = 2;
     int role = 0;                 /* ICV6Role */
@@ -16,6 +18,7 @@ struct Config {
     uint16_t host_port = 62056;   /* host's game (session) port */
     uint16_t game_port = 62056;   /* local game port treated as session socket */
     uint16_t discovery_port_base = 62900;
+    uint16_t bridge_discovery_base = 0; /* guest Bridge only; 0 uses normal discovery */
     bool enable_p2p = true;
     bool enable_engine_patch = true;
     bool vlan_broadcast_fanout = true;
