@@ -23,6 +23,13 @@ func (a *app) injectTool() (inject.Tool, error) {
 // elevated; the injector cannot load the DLL into another process otherwise.
 const adminHint = "当前不是管理员：注入需要管理员权限。请以管理员身份重新运行 CivLink 后再试。"
 
+func injectStatusNote(status string) string {
+	if !ipc.IsAdmin() {
+		return adminHint + "  " + status
+	}
+	return status
+}
+
 // patchStatusText renders the patch bits and peer list from a live snapshot.
 func patchStatusText(s *ipc.Snapshot) (string, string) {
 	text, hit, miss := s.PatchSummary()
@@ -64,7 +71,7 @@ func (a *app) refreshInject() {
 	}
 	g, err := inject.FindGame()
 	if err != nil {
-		p.injectNote.SetText(err.Error())
+		p.injectNote.SetText(injectStatusNote(err.Error()))
 		p.injectBtn.SetEnabled(false)
 		p.injectRemove.SetEnabled(p.bridgeSession != nil && !p.injecting)
 		setStatus("补丁状态：等待游戏启动后读取", "对端：—")
@@ -77,7 +84,7 @@ func (a *app) refreshInject() {
 		err = tool.VerifyChecksums()
 	}
 	if err != nil {
-		p.injectNote.SetText(err.Error())
+		p.injectNote.SetText(injectStatusNote(err.Error()))
 		p.injectBtn.SetEnabled(false)
 		p.injectRemove.SetEnabled(p.bridgeSession != nil && !p.injecting)
 		setStatus("补丁状态：注入组件校验失败", "对端：—")
@@ -101,7 +108,7 @@ func (a *app) refreshInject() {
 		snap, snapErr := a.reader.Read(g.PID)
 		a.post(func() {
 			if serr != nil {
-				p.injectNote.SetText(fmt.Sprintf("文明 VI %s · PID %d · 状态未知", g.Kind, g.PID))
+				p.injectNote.SetText(injectStatusNote(fmt.Sprintf("文明 VI %s · PID %d · 状态未知", g.Kind, g.PID)))
 				return
 			}
 			state := "未注入"
@@ -150,7 +157,7 @@ func directInjectConfig(host bool, address string, patch bool) (inject.Config, e
 }
 
 // injectPrecheck runs the shared gates before touching the game: admin rights,
-// the other-track guard, game presence, helper checksums and config validity.
+// game presence, helper checksums and config validity.
 func (a *app) injectPrecheck() (inject.Game, inject.Tool, error) {
 	p := &a.play
 	if p.injecting {
@@ -161,9 +168,6 @@ func (a *app) injectPrecheck() (inject.Game, inject.Tool, error) {
 	}
 	if !ipc.IsAdmin() {
 		return inject.Game{}, inject.Tool{}, errors.New(adminHint)
-	}
-	if blocked, reason := a.guardCheck(routeB); blocked {
-		return inject.Game{}, inject.Tool{}, errors.New(reason)
 	}
 	g, err := inject.FindGame()
 	if err != nil {
@@ -211,6 +215,7 @@ func (a *app) doInject() {
 		return
 	}
 	p.injecting = true
+	a.updateBridgeControls()
 	p.injectBtn.SetEnabled(false)
 	p.injectRemove.SetEnabled(false)
 	p.injectNote.SetText("正在注入网络组件…")
@@ -220,12 +225,13 @@ func (a *app) doInject() {
 		out, e := inject.Inject(ctx, tool, g.PID)
 		a.post(func() {
 			p.injecting = false
+			a.updateBridgeControls()
 			if e != nil {
 				a.say("注入失败：" + out)
 				a.refreshInject()
 				return
 			}
-			a.say("注入成功。保持游戏主菜单状态后即可进入联机；建议以管理员身份重新运行 CivLink。")
+			a.say("注入成功。请从游戏的局域网界面联机。")
 			a.refreshInject()
 		})
 	}()
@@ -258,6 +264,7 @@ func (a *app) doRemove() {
 		return
 	}
 	p.injecting = true
+	a.updateBridgeControls()
 	p.injectBtn.SetEnabled(false)
 	p.injectRemove.SetEnabled(false)
 	p.injectNote.SetText("正在移除注入…")
@@ -267,6 +274,7 @@ func (a *app) doRemove() {
 		out, e := inject.Remove(ctx, tool, g.PID)
 		a.post(func() {
 			p.injecting = false
+			a.updateBridgeControls()
 			if e != nil {
 				a.say("移除失败：" + out)
 				a.refreshInject()

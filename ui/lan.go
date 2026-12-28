@@ -56,7 +56,7 @@ func (a *app) loadLAN() {
 	selected := 0
 	for i, n := range p.networks {
 		labels = append(labels, n.Name+"   "+n.Prefix.String())
-		if strings.HasPrefix(strings.ToLower(n.Name), "civlink2") || (strings.Contains(strings.ToLower(n.Name), "radmin") && !strings.HasPrefix(strings.ToLower(p.networks[selected].Name), "civlink2")) {
+		if strings.Contains(strings.ToLower(n.Name), "radmin") {
 			selected = i
 		}
 	}

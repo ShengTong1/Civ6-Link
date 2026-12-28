@@ -53,10 +53,10 @@ try {
     & $Go build -mod=vendor -buildvcs=false -trimpath -ldflags "-s -w -H windowsgui -X civlink/core/sim.overlaySHA=$digest -X $injectLd" -o $exe .
     if($LASTEXITCODE -ne 0){throw 'build failed'}
     if((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne '2.0.3.0'){throw 'version mismatch'}
-    $files=@('CivLink.exe','CivLink-OverlayTest.exe','hookdll64.dll','CivLinkInject.exe','inject-sha256.txt','overlay.txt','OVERLAY-LICENSES.txt','README.md','NOTICE.txt','TESTING.md','smoke.txt','network-smoke.txt','selftest.txt','WAN.md')
-    Copy-Item -LiteralPath README.md,NOTICE.txt,docs/TESTING.md,docs/WAN.md,docs/OVERLAY-LICENSES.txt -Destination $dest
-    foreach($test in 'smoke','network-smoke','selftest'){
-        $mode=if($test -eq 'network-smoke'){'--network --smoke'}else{"--$test"}
+    $files=@('CivLink.exe','CivLink-OverlayTest.exe','hookdll64.dll','CivLinkInject.exe','inject-sha256.txt','overlay.txt','OVERLAY-LICENSES.txt','README.md','NOTICE.txt','TESTING.md','smoke.txt','selftest.txt','BRIDGE_M2.md','SERVER_DEPLOY.md','CROSS_PUBLIC_LAB.md')
+    Copy-Item -LiteralPath README.md,NOTICE.txt,docs/TESTING.md,docs/BRIDGE_M2.md,docs/SERVER_DEPLOY.md,docs/CROSS_PUBLIC_LAB.md,docs/OVERLAY-LICENSES.txt -Destination $dest
+    foreach($test in 'smoke','selftest'){
+        $mode="--$test"
         $err=Join-Path $root "build/$test.err"
         $log=Join-Path $dest "$test.txt"
         $p=Start-Process -FilePath $exe -ArgumentList $mode -WindowStyle Hidden -Wait -PassThru -RedirectStandardError $err -RedirectStandardOutput $log

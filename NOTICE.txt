@@ -1,10 +1,4 @@
 CivLink 2.0.3 / local Windows build
-Optional external network engine installed separately from its official distribution:
-EasyTier 2.7.2 (LGPL-3.0), https://github.com/EasyTier/EasyTier/tree/v2.7.2
-Source and release information: https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2
-Wintun 0.14.1 prebuilt binary, WireGuard LLC, https://www.wintun.net/
-Packet.dll (Npcap 1.79), Insecure.Com LLC, https://npcap.com/
-Third-party terms apply. No EasyTier, Wintun or Npcap executable files are bundled in these ZIP archives.
 
 CivLink-OverlayTest.exe is a standalone network test. It uses the original v0.4.1 overlay_engine.cpp,
 overlay_engine.h, overlay_proto.h, icv6_util.h and injciv6_ipc.h and selected network tests from

@@ -163,7 +163,7 @@ func (h *History) Rows() []Row {
 }
 func (h *History) Overlay() string {
 	if h.overlay == "" {
-		return "未收到有效 ICV6 状态。CL2 座位和中继信息请在组网窗口查看。"
+		return "未收到有效 ICV6 状态。注入和 Bridge 会话状态可在「开始联机」查看。"
 	}
 	return h.overlay
 }

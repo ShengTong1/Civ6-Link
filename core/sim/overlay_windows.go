@@ -32,7 +32,7 @@ func overlayReport(out []byte) (string, error) {
 		"8 端回环  ·  %d 个 UDP 包，56 个方向逐一核验，离开与重入通过\r\n"+
 		"协议模拟  ·  房主中继、直连恢复、广播分发、双栈和 NAT 变更通过\r\n"+
 		"模拟直连中断  ·  默认双向收到 %d/60、%d/60，实验参数 %d/60、%d/60\r\n"+
-		"实验参数只用于对照，不改变 CL2 联机线路。\r\n", sets, checks, frames, ab, ba, fastAB, fastBA), nil
+		"实验参数仅用于本机模拟。\r\n", sets, checks, frames, ab, ba, fastAB, fastBA), nil
 }
 
 func overlay(ctx context.Context) (string, error) {
