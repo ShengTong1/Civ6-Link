@@ -77,8 +77,8 @@ func TestCVLRIncomingMatchesRustFilter(t *testing.T) {
 	}
 }
 
-func TestLocalRelayServerUnicastBroadcastAndToken(t *testing.T) {
-	srv, err := StartLocalRelay("127.0.0.1:0", 424242)
+func TestRelayServerUnicastBroadcastAndToken(t *testing.T) {
+	srv, err := StartRelay("127.0.0.1:0", 424242)
 	if err != nil {
 		t.Fatal(err)
 	}

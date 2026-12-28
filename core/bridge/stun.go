@@ -6,7 +6,7 @@ import (
 	"errors"
 	"net"
 	"sync"
-	"time"
+	"sync/atomic"
 )
 
 // Minimal RFC 5389 STUN Binding client and server (stdlib only), mirroring the
@@ -147,64 +147,85 @@ func parseSTUNResponse(buf []byte, wantTxn [12]byte) (*net.UDPAddr, error) {
 	return nil, errors.New("STUN response missing mapped address")
 }
 
-// LocalSTUNServer is a minimal RFC 5389 Binding responder for local tests and
-// bridgelab. It never contacts external hosts.
-type LocalSTUNServer struct {
-	conn *net.UDPConn
-	done chan struct{}
-	wg   sync.WaitGroup
+// STUNServer responds to RFC 5389 Binding requests on the bound UDP socket.
+type STUNServer struct {
+	conn      *net.UDPConn
+	done      chan struct{}
+	closeOnce sync.Once
+	readErr   error
+	replies   atomic.Uint64
 }
 
+// LocalSTUNServer is the legacy name of STUNServer.
+type LocalSTUNServer = STUNServer
+
 func StartLocalSTUN(bindAddr string) (*LocalSTUNServer, error) {
-	a, err := net.ResolveUDPAddr("udp", bindAddr)
+	return StartSTUN(bindAddr)
+}
+
+func StartSTUN(bindAddr string) (*STUNServer, error) {
+	c, err := listenServerUDP(bindAddr)
 	if err != nil {
 		return nil, err
 	}
-	c, err := net.ListenUDP("udp", a)
-	if err != nil {
-		return nil, err
-	}
-	s := &LocalSTUNServer{conn: c, done: make(chan struct{})}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		buf := make([]byte, 2048)
-		for {
-			_ = c.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-			n, from, err := c.ReadFromUDP(buf)
-			if err != nil {
-				select {
-				case <-s.done:
-					return
-				default:
-				}
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					continue
-				}
-				return
-			}
-			b := buf[:n]
-			if len(b) < 20 || binary.BigEndian.Uint16(b[0:2]) != stunTypeBindingReq || !isSTUNMessage(b) {
-				continue
-			}
-			if int(binary.BigEndian.Uint16(b[2:4]))+20 > len(b) {
-				continue
-			}
-			resp := buildSTUNSuccess(b[8:20], from)
-			_, _ = c.WriteToUDP(resp, from)
-		}
-	}()
+	s := &STUNServer{conn: c, done: make(chan struct{})}
+	go s.loop()
 	return s, nil
 }
 
-func (s *LocalSTUNServer) Addr() *net.UDPAddr { return s.conn.LocalAddr().(*net.UDPAddr) }
-
-func (s *LocalSTUNServer) Close() {
-	select {
-	case <-s.done:
-	default:
-		close(s.done)
-		_ = s.conn.Close()
-		s.wg.Wait()
+func (s *STUNServer) loop() {
+	defer close(s.done)
+	buf := make([]byte, 65536)
+	for {
+		n, from, err := s.conn.ReadFromUDP(buf)
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				s.readErr = err
+			}
+			return
+		}
+		b := buf[:n]
+		if !validSTUNBindingRequest(b) {
+			continue
+		}
+		resp := buildSTUNSuccess(b[8:20], from)
+		if _, err := s.conn.WriteToUDP(resp, from); err == nil {
+			s.replies.Add(1)
+		}
 	}
+}
+
+func validSTUNBindingRequest(b []byte) bool {
+	if !isSTUNMessage(b) || binary.BigEndian.Uint16(b[0:2]) != stunTypeBindingReq {
+		return false
+	}
+	length := int(binary.BigEndian.Uint16(b[2:4]))
+	if length%4 != 0 || length != len(b)-20 {
+		return false
+	}
+	for offset := 20; offset < len(b); {
+		size := int(binary.BigEndian.Uint16(b[offset+2 : offset+4]))
+		offset += 4 + ((size + 3) &^ 3)
+		if offset > len(b) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *STUNServer) Addr() *net.UDPAddr    { return s.conn.LocalAddr().(*net.UDPAddr) }
+func (s *STUNServer) Done() <-chan struct{} { return s.done }
+func (s *STUNServer) Replies() uint64       { return s.replies.Load() }
+
+// Err returns a listener error after Done is closed.
+func (s *STUNServer) Err() error {
+	<-s.done
+	return s.readErr
+}
+
+func (s *STUNServer) Close() {
+	s.closeOnce.Do(func() {
+		_ = s.conn.Close()
+		<-s.done
+	})
 }

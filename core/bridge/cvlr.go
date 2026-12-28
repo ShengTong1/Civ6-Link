@@ -119,23 +119,23 @@ func randomPeerID(room uint32) uint32 {
 	return id
 }
 
-// LocalRelayServer is a zero-dependency CVLR relay for loopback tests and
-// self-hosted Bridge relays. It mirrors civlink/relay/src/main.rs semantics:
+// RelayServer serves CVLR v1 UDP for both self-hosted relays and simulations.
+// It mirrors civlink/relay/src/main.rs wire semantics:
 // REGISTER (8-byte token), unicast DATA to dst, broadcast DATA with dst=0 fanned
 // out to other peers in the room (rewritten dst, no echo to sender), HEARTBEAT,
 // and 45s idle reaping.
-type LocalRelayServer struct {
+type RelayServer struct {
 	conn      *net.UDPConn
 	token     uint64
 	mu        sync.Mutex
 	peers     map[relayKey]*relayPeer
-	closed    chan struct{}
+	done      chan struct{}
+	readErr   error
 	closeOnce sync.Once
-	wg        sync.WaitGroup
 
-	forwarded  uint64
-	dropped    uint64
-	registered uint64
+	forwarded  atomic.Uint64
+	dropped    atomic.Uint64
+	registered atomic.Uint64
 }
 
 type relayKey struct {
@@ -148,66 +148,88 @@ type relayPeer struct {
 	lastSeen time.Time
 }
 
-// StartLocalRelay binds a CVLR relay on the given UDP bind address (pass
-// "127.0.0.1:0" for an ephemeral loopback port; port 34800 for a real local relay).
-func StartLocalRelay(bindAddr string, token uint64) (*LocalRelayServer, error) {
-	addr, err := net.ResolveUDPAddr("udp", bindAddr)
-	if err != nil {
-		return nil, err
+const (
+	relayPeerTimeout  = 45 * time.Second
+	relayReapInterval = 5 * time.Second
+)
+
+// StartRelay binds a CVLR relay with a required nonzero registration token.
+func StartRelay(bindAddr string, token uint64) (*RelayServer, error) {
+	if token == 0 {
+		return nil, errors.New("relay requires a nonzero token")
 	}
-	c, err := net.ListenUDP("udp", addr)
+	return startRelay(bindAddr, token)
+}
+
+// LocalRelayServer is the legacy name of RelayServer.
+type LocalRelayServer = RelayServer
+
+// StartLocalRelay preserves the legacy helper's optional token for local tests.
+func StartLocalRelay(bindAddr string, token uint64) (*LocalRelayServer, error) {
+	return startRelay(bindAddr, token)
+}
+
+func startRelay(bindAddr string, token uint64) (*RelayServer, error) {
+	c, err := listenServerUDP(bindAddr)
 	if err != nil {
 		return nil, err
 	}
 	_ = c.SetReadBuffer(4 << 20)
 	_ = c.SetWriteBuffer(2 << 20)
-	s := &LocalRelayServer{
-		conn:   c,
-		token:  token,
-		peers:  make(map[relayKey]*relayPeer),
-		closed: make(chan struct{}),
+	s := &RelayServer{
+		conn:  c,
+		token: token,
+		peers: make(map[relayKey]*relayPeer),
+		done:  make(chan struct{}),
 	}
-	s.wg.Add(1)
 	go s.loop()
 	return s, nil
 }
 
-func (s *LocalRelayServer) LocalAddr() *net.UDPAddr {
+func (s *RelayServer) LocalAddr() *net.UDPAddr {
 	return s.conn.LocalAddr().(*net.UDPAddr)
 }
 
-func (s *LocalRelayServer) Close() {
+func (s *RelayServer) Close() {
 	s.closeOnce.Do(func() {
-		close(s.closed)
 		_ = s.conn.Close()
-		s.wg.Wait()
+		<-s.done
 	})
 }
 
-func (s *LocalRelayServer) loop() {
-	defer s.wg.Done()
+func (s *RelayServer) Done() <-chan struct{} { return s.done }
+
+// Err returns a listener error after Done is closed.
+func (s *RelayServer) Err() error {
+	<-s.done
+	return s.readErr
+}
+
+func (s *RelayServer) loop() {
+	defer close(s.done)
+	// Read the full UDP datagram so a valid prefix of an oversized frame
+	// cannot be mistaken for a valid frame.
 	buf := make([]byte, 65536)
-	lastReap := time.Now()
+	nextReap := time.Now().Add(relayReapInterval)
 	for {
-		_ = s.conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		_ = s.conn.SetReadDeadline(nextReap)
 		n, from, err := s.conn.ReadFromUDP(buf)
+		now := time.Now()
+		if !now.Before(nextReap) {
+			s.reap(now)
+			nextReap = now.Add(relayReapInterval)
+		}
 		if err != nil {
-			select {
-			case <-s.closed:
+			if errors.Is(err, net.ErrClosed) {
 				return
-			default:
 			}
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				if time.Since(lastReap) > 5*time.Second {
-					lastReap = time.Now()
-					s.reap()
-				}
 				continue
 			}
+			s.readErr = err
 			return
 		}
-		out := s.handle(buf[:n], from)
-		for _, m := range out {
+		for _, m := range s.handle(buf[:n], from, now) {
 			_, _ = s.conn.WriteToUDP(m.data, m.to)
 		}
 	}
@@ -218,13 +240,12 @@ type relayOut struct {
 	data []byte
 }
 
-func (s *LocalRelayServer) handle(datagram []byte, from *net.UDPAddr) []relayOut {
+func (s *RelayServer) handle(datagram []byte, from *net.UDPAddr, now time.Time) []relayOut {
 	p, err := DecodeCVLR(datagram)
 	if err != nil {
-		atomic.AddUint64(&s.dropped, 1)
+		s.dropped.Add(1)
 		return nil
 	}
-	now := time.Now()
 	errFrame := func(code byte) []relayOut {
 		b, _ := EncodeCVLR(CVLRKindError, p.Room, p.Src, 0, p.Seq, []byte{code})
 		return []relayOut{{to: from, data: b}}
@@ -235,25 +256,25 @@ func (s *LocalRelayServer) handle(datagram []byte, from *net.UDPAddr) []relayOut
 	switch p.Kind {
 	case CVLRKindRegister:
 		if p.Room == 0 || p.Src == 0 || len(p.Payload) != 8 {
-			atomic.AddUint64(&s.dropped, 1)
+			s.dropped.Add(1)
 			return errFrame(CVLRErrBadRoom)
 		}
 		tok := binary.BigEndian.Uint64(p.Payload)
 		if s.token != 0 && tok != s.token {
-			atomic.AddUint64(&s.dropped, 1)
+			s.dropped.Add(1)
 			return errFrame(CVLRErrBadToken)
 		}
 		addrCopy := *from
 		s.peers[relayKey{p.Room, p.Src}] = &relayPeer{addr: &addrCopy, lastSeen: now}
-		atomic.AddUint64(&s.registered, 1)
+		s.registered.Add(1)
 		b, _ := EncodeCVLR(CVLRKindRegisterOK, p.Room, p.Src, 0, p.Seq, nil)
 		return []relayOut{{to: from, data: b}}
 
 	case CVLRKindData, CVLRKindHeartbeat:
 		key := relayKey{p.Room, p.Src}
 		sp, ok := s.peers[key]
-		if !ok || sp.addr.String() != from.String() || now.Sub(sp.lastSeen) >= 45*time.Second {
-			atomic.AddUint64(&s.dropped, 1)
+		if !ok || sp.addr.String() != from.String() || now.Sub(sp.lastSeen) >= relayPeerTimeout {
+			s.dropped.Add(1)
 			return errFrame(CVLRErrUnregAddr)
 		}
 		sp.lastSeen = now
@@ -264,7 +285,7 @@ func (s *LocalRelayServer) handle(datagram []byte, from *net.UDPAddr) []relayOut
 		var out []relayOut
 		if p.Dst == 0 {
 			for k, rp := range s.peers {
-				if k.room != p.Room || k.peer == p.Src || now.Sub(rp.lastSeen) >= 45*time.Second {
+				if k.room != p.Room || k.peer == p.Src || now.Sub(rp.lastSeen) >= relayPeerTimeout {
 					continue
 				}
 				if rp.addr.String() == from.String() {
@@ -277,8 +298,8 @@ func (s *LocalRelayServer) handle(datagram []byte, from *net.UDPAddr) []relayOut
 			}
 		} else {
 			rp, ok := s.peers[relayKey{p.Room, p.Dst}]
-			if !ok || now.Sub(rp.lastSeen) >= 45*time.Second {
-				atomic.AddUint64(&s.dropped, 1)
+			if !ok || now.Sub(rp.lastSeen) >= relayPeerTimeout {
+				s.dropped.Add(1)
 				return errFrame(CVLRErrNoPeer)
 			}
 			if rp.addr.String() != from.String() {
@@ -288,24 +309,23 @@ func (s *LocalRelayServer) handle(datagram []byte, from *net.UDPAddr) []relayOut
 				}
 			}
 		}
-		atomic.AddUint64(&s.forwarded, uint64(len(out)))
+		s.forwarded.Add(uint64(len(out)))
 		return out
 	}
-	atomic.AddUint64(&s.dropped, 1)
+	s.dropped.Add(1)
 	return nil
 }
 
-func (s *LocalRelayServer) reap() {
+func (s *RelayServer) reap(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
 	for k, p := range s.peers {
-		if now.Sub(p.lastSeen) >= 45*time.Second {
+		if now.Sub(p.lastSeen) >= relayPeerTimeout {
 			delete(s.peers, k)
 		}
 	}
 }
 
-func (s *LocalRelayServer) Stats() (forwarded, dropped, registered uint64) {
-	return atomic.LoadUint64(&s.forwarded), atomic.LoadUint64(&s.dropped), atomic.LoadUint64(&s.registered)
+func (s *RelayServer) Stats() (forwarded, dropped, registered uint64) {
+	return s.forwarded.Load(), s.dropped.Load(), s.registered.Load()
 }
