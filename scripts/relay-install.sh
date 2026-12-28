@@ -6,7 +6,6 @@ export LC_ALL=C
 
 dir=/usr/local/lib/civlink-relay
 conf=/etc/civlink-relay
-env_file=$conf/relay.env
 cloud_file=$conf/cloud.env
 service=civlink-relay.service
 unit=/etc/systemd/system/$service
@@ -37,7 +36,7 @@ if [ "$action" = --uninstall ]; then
     fi
     rm -f "$dir/civlink-relay"
     if [ -d "$dir" ]; then rmdir "$dir" 2>/dev/null || :; fi
-    printf 'Uninstalled. Configuration and service account retained. Credential files: %s and %s\n' "$env_file" "$cloud_file"
+    printf 'Uninstalled. Configuration and service account retained. Credential file: %s\n' "$cloud_file"
     exit 0
 fi
 
@@ -54,7 +53,7 @@ sha256sum -c SHA256SUMS
 fragment=$(systemctl show -p FragmentPath "$service" | cut -d= -f2)
 [ -z "$fragment" ] || [ "$fragment" = "$unit" ] || die "A different unit already uses $service: $fragment"
 if [ "$action" = --upgrade ]; then
-    [ -f "$unit" ] && [ -x "$dir/civlink-relay" ] && [ -f "$env_file" ] ||
+    [ -f "$unit" ] && [ -x "$dir/civlink-relay" ] ||
         die 'No complete CivLink relay installation found to upgrade.'
 else
     [ ! -e "$unit" ] && [ ! -e "$dir/civlink-relay" ] ||
@@ -83,35 +82,20 @@ only_pid() {
 }
 pid=0
 if [ "$action" = --upgrade ]; then pid=$(main_pid); fi
-for port in 34800 3478; do
-    listeners=$(sockets "$port") || die "Could not check UDP $port."
-    if [ -n "$listeners" ]; then
-        if [ "${pid:-0}" = 0 ] || ! printf '%s\n' "$listeners" | only_pid "$pid"; then
-            printf '%s\n' "$listeners" >&2
-            die "UDP $port is occupied by another process. Stop or relocate it first."
-        fi
+port=34800
+listeners=$(sockets "$port") || die "Could not check UDP $port."
+if [ -n "$listeners" ]; then
+    if [ "${pid:-0}" = 0 ] || ! printf '%s\n' "$listeners" | only_pid "$pid"; then
+        printf '%s\n' "$listeners" >&2
+        die "UDP $port is occupied by another process. Stop or relocate it first."
     fi
-done
+fi
 
 if ! getent passwd civlink-relay >/dev/null; then
     useradd --system --user-group --no-create-home --shell /sbin/nologin civlink-relay
 fi
 install -d -o root -g root -m 0755 "$dir"
 install -d -o root -g root -m 0700 "$conf"
-if [ ! -e "$env_file" ]; then
-    token=$(od -An -N8 -tu8 /dev/urandom | tr -d '[:space:]')
-    while [ "$token" = 0 ]; do
-        token=$(od -An -N8 -tu8 /dev/urandom | tr -d '[:space:]')
-    done
-    case "$token" in ''|*[!0-9]*) die 'Could not generate a decimal token.' ;; esac
-    temp_env=$(mktemp "$conf/.relay.env.XXXXXX")
-    printf 'CIVLINK_RELAY_TOKEN=%s\n' "$token" > "$temp_env"
-    mv -f "$temp_env" "$env_file"
-    unset token
-fi
-chown root:root "$env_file"
-chmod 0600 "$env_file"
-
 if [ ! -e "$cloud_file" ]; then
     admin=$(od -An -v -N32 -tx1 /dev/urandom | tr -d '[:space:]')
     while [ "$admin" = 0000000000000000000000000000000000000000000000000000000000000000 ]; do
@@ -179,28 +163,25 @@ ready() {
     systemctl is-active --quiet "$service" || return 1
     current=$(main_pid) || return 1
     [ "${current:-0}" != 0 ] || return 1
-    for p in 34800 3478; do
-        bound=$(sockets "$p") || return 1
-        [ -n "$bound" ] && printf '%s\n' "$bound" | only_pid "$current" || return 1
-    done
+    bound=$(sockets "$port") || return 1
+    [ -n "$bound" ] && printf '%s\n' "$bound" | only_pid "$current"
 }
 attempt=0
 until ready; do
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 10 ] || die "Service did not bind UDP 34800 and 3478."
+    [ "$attempt" -lt 10 ] || die "Service did not bind UDP 34800."
     sleep 1
 done
 if [ "$action" = install ]; then systemctl enable "$service"; fi
 changed=0
 
-printf 'Service ready. Permit inbound UDP 34800 (relay). Legacy STUN clients also need UDP 3478. CVLR v2 is plaintext, unencrypted.\n'
+printf 'Service ready. Permit inbound UDP 34800 (relay). CVLR v2 is plaintext, unencrypted.\n'
 if command -v ufw >/dev/null; then
-    printf 'UFW examples: sudo ufw allow 34800/udp; sudo ufw allow 3478/udp\n'
+    printf 'UFW examples: sudo ufw allow 34800/udp\n'
 fi
 if command -v firewall-cmd >/dev/null; then
     printf 'firewalld examples (use the active zone):\n'
-    printf '  sudo firewall-cmd --permanent --add-port=34800/udp --add-port=3478/udp\n'
+    printf '  sudo firewall-cmd --permanent --add-port=34800/udp\n'
     printf '  sudo firewall-cmd --reload\n'
 fi
-printf 'Token file: %s\nView privately: sudo cat %s\n' "$env_file" "$env_file"
 printf 'Cloud administrator credential (view privately): sudo cat %s\n' "$cloud_file"

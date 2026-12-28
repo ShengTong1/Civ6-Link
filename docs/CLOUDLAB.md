@@ -56,14 +56,16 @@ JSON 字段：`mode relay channel payload_size sent recv matched lost loss_pct d
 
 ```sh
 # 本机回环自测（两个进程 + 本地测试中继）
-civlink-relay -relay-bind 127.0.0.1:34800 -stun-bind off -cloud on -token 12345 &
+# admin.txt 包含测试用的 64 位十六进制开房凭据，权限设为 0600
+CIVLINK_CLOUD_ADMIN="$(cat admin.txt)" civlink-relay -relay-bind 127.0.0.1:34800 &
 cloudlab -mode host  -relay 127.0.0.1:34800 -admin-credential-file admin.txt \
          -invite-out invite.txt -duration 10s -samples 80 -allow-loopback &
+# 在 host 写出 invite.txt 后，于另一个终端执行 guest
 cloudlab -mode guest -relay 127.0.0.1:34800 -invite "$(cat invite.txt)" \
          -duration 10s -samples 80 -allow-loopback
 ```
 
-`-allow-loopback` 说明：CLB3 只接受公网形态的 `relay_endpoint`，回环地址无法编码。该标志让 host 在 CLB3 中嵌入占位公网端点、guest 用真实 `-relay` 覆盖，从而支持本机两进程自测。真实公网实测（M5）不需要该标志，`-relay` 与 CLB3 端点一致即可。
+`-allow-loopback` 说明：CLB3 只接受公网形态的 `relay_endpoint`，回环地址无法编码。该标志让 host 在 CLB3 中嵌入占位公网端点、guest 用真实 `-relay` 覆盖，从而支持本机两进程自测。公网模式使用与 CLB3 一致的 `-relay`。CVLR v2 数据明文传输，请仅在可信环境中测试。
 
 ## 主要 flag
 

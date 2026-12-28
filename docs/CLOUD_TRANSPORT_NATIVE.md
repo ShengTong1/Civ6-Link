@@ -95,7 +95,7 @@ Windows 验证使用 MSVC x64 19.51.36260（工具集目录 14.51.36231）和 Wi
 | `CivLinkInject.exe` | 分别用 `/c /Fo:<object>` 编译 `cli/inject.cpp` 和 `src/inject.cpp`，给两个对象使用不同的名称；链接 `shell32.lib advapi32.lib`。 |
 | `nic_policy.exe` | `tests/nic_policy.cpp`、`src/nic_policy.cpp`（两个对象名须不同）及 `src/icv6_config.cpp`；链接 `ws2_32.lib iphlpapi.lib`。 |
 | `bridge_discovery.exe` | `tests/bridge_discovery.cpp` 与 `src/` 的 `overlay_engine.cpp icv6_config.cpp icv6_log.cpp`；链接 `ws2_32.lib`。 |
-| `cloud_transport.exe` | `tests/cloud_transport.cpp` 加上 Bridge 测试同一组 `src/` 文件和 `src/relay_transport.cpp`；链接 `ws2_32.lib`。 |
+| `cloud_transport.exe` | `tests/cloud_transport.cpp` 加上 发现端口测试同一组 `src/` 文件和 `src/relay_transport.cpp`；链接 `ws2_32.lib`。 |
 
 运行 `nic_policy.exe`、`bridge_discovery.exe` 和
 `cloud_transport.exe .\hookdll64.dll`。第三项会自建命名管道并把 DLL 加载到测试

@@ -1,13 +1,12 @@
 [Unit]
-Description=CivLink UDP relay and STUN
+Description=CivLink CVLR v2 UDP relay
 After=network.target
 
 [Service]
 Type=simple
 User=civlink-relay
-EnvironmentFile=/etc/civlink-relay/relay.env
-EnvironmentFile=-/etc/civlink-relay/cloud.env
-ExecStart=/usr/local/lib/civlink-relay/civlink-relay --relay-bind 0.0.0.0:34800 --stun-bind 0.0.0.0:3478
+EnvironmentFile=/etc/civlink-relay/cloud.env
+ExecStart=/usr/local/lib/civlink-relay/civlink-relay --relay-bind 0.0.0.0:34800
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=10
