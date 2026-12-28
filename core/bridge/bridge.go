@@ -170,7 +170,7 @@ func (b *Bridge) Start() error {
 			return fmt.Errorf("bind bridge data port %d: %w", b.cfg.DataPort, err)
 		}
 		_ = b.dataConn.SetReadBuffer(4 << 20)
-		b.discConns = make([]*net.UDPConn, ClientDiscPortCount)
+		b.discConns = make([]*net.UDPConn, 0, ClientDiscPortCount)
 		for i := 0; i < ClientDiscPortCount; i++ {
 			c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: int(b.cfg.DiscPortBase) + i})
 			if err != nil {
@@ -182,7 +182,7 @@ func (b *Bridge) Start() error {
 				return fmt.Errorf("bind bridge discovery port %d: %w", int(b.cfg.DiscPortBase)+i, err)
 			}
 			_ = c.SetReadBuffer(1 << 20)
-			b.discConns[i] = c
+			b.discConns = append(b.discConns, c)
 		}
 	}
 
