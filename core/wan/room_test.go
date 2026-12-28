@@ -77,6 +77,176 @@ func TestPeerStatus(t *testing.T) {
 	}
 }
 
+// The zero P2P profile must reproduce the 2.0.3 pure relay baseline byte for
+// byte, including the --no-listener assertion that keeps P2P off.
+func TestProfileZeroIsBaseline(t *testing.T) {
+	now := time.Now()
+	var key [32]byte
+	key[0] = 8
+	secret := base64.StdEncoding.EncodeToString(key[:])
+	v, _ := json.Marshal(map[string]any{"credential_secret": secret, "expiry_unix": now.Add(time.Hour).Unix()})
+	r, e := FromHub("8.8.8.8", v, now)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, seat := range []int{1, 3, 8} {
+		base, e := r.Args(seat)
+		if e != nil {
+			t.Fatal(e)
+		}
+		profile, e := r.ArgsWithProfile(seat, P2PProfile{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		if strings.Join(profile, "\x00") != strings.Join(base, "\x00") {
+			t.Fatalf("seat %d zero profile differs from Args:\n%s\n%s", seat, base, profile)
+		}
+		s := strings.Join(profile, " ")
+		for _, must := range []string{"--disable-p2p true", "--disable-udp-hole-punching true", "--disable-tcp-hole-punching true", "--disable-sym-hole-punching true", "--disable-ipv6 true", "--no-listener", "--disable-relay-data true", "--stun-servers"} {
+			if !strings.Contains(s, must) {
+				t.Fatalf("seat %d baseline lost %q: %s", seat, must, s)
+			}
+		}
+		for _, mustNot := range []string{"--latency-first", "--disable-p2p false", "--disable-udp-hole-punching false"} {
+			if strings.Contains(s, mustNot) {
+				t.Fatalf("seat %d baseline must not contain %q: %s", seat, mustNot, s)
+			}
+		}
+	}
+	// Readable spots from the original baseline must not have been lost.
+	if !strings.Contains(strings.Join(baseFlagsArgs(t, r, 3), " "), "--peers quic://8.8.8.8:34837") {
+		t.Fatal("peer entry missing")
+	}
+}
+
+func baseFlagsArgs(t *testing.T, r Room, seat int) []string {
+	t.Helper()
+	args, e := r.Args(seat)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return args
+}
+
+func testRoom(t *testing.T) Room {
+	t.Helper()
+	now := time.Now()
+	var key [32]byte
+	key[0] = 8
+	secret := base64.StdEncoding.EncodeToString(key[:])
+	v, _ := json.Marshal(map[string]any{"credential_secret": secret, "expiry_unix": now.Add(time.Hour).Unix()})
+	r, e := FromHub("8.8.8.8", v, now)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return r
+}
+
+func flagValue(args []string, name string) (string, bool) {
+	for i, s := range args {
+		if s == name && i+1 < len(args) {
+			return args[i+1], true
+		}
+	}
+	return "", false
+}
+
+// Enabling the experimental P2P switch: listener is allowed, P2P and UDP hole
+// punching are enabled, latency-first is on, STUN can be pinned, and the
+// safety baseline (including --disable-relay-data true) is never relaxed.
+func TestProfileP2PArgs(t *testing.T) {
+	r := testRoom(t)
+	args, e := r.ArgsWithProfile(3, P2PProfile{EnableP2P: true})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := " " + strings.Join(args, " ") + " "
+	for _, must := range []string{"--disable-p2p false", "--disable-udp-hole-punching false", "--latency-first true"} {
+		if !strings.Contains(s, " "+must+" ") {
+			t.Fatalf("P2P profile missing %q: %s", must, s)
+		}
+	}
+	if strings.Contains(s, " --no-listener ") {
+		t.Fatalf("P2P profile still has --no-listener: %s", s)
+	}
+	// Client never relays other peers' data.
+	if v, ok := flagValue(args, "--disable-relay-data"); !ok || v != "true" {
+		t.Fatalf("client must keep --disable-relay-data true, got %q (%v)", v, ok)
+	}
+	for _, must := range []string{"--private-mode true", "--secure-mode true", "--disable-upnp true", "--manual-routes", "--accept-dns false", "--tcp-whitelist 65535", "--udp-whitelist 32768-65535", "--disable-sym-hole-punching true", "--disable-tcp-hole-punching true", "--disable-ipv6 true", "--disable-quic-input true", "--disable-kcp-input true", "--mtu 1380"} {
+		if !strings.Contains(s, " "+must+" ") {
+			t.Fatalf("P2P profile dropped safety flag %q: %s", must, s)
+		}
+	}
+	// Seat-bound flags are unchanged.
+	if v, _ := flagValue(args, "--ipv4"); v != "10.216.73.3/24" {
+		t.Fatalf("ipv4 = %q", v)
+	}
+	if v, _ := flagValue(args, "--ipv6"); v != "" {
+		t.Fatalf("unexpected ipv6 flag %q", v)
+	}
+}
+
+func TestProfileSymAndIPv6AndStun(t *testing.T) {
+	r := testRoom(t)
+	args, e := r.ArgsWithProfile(2, P2PProfile{EnableP2P: true, EnableSymPunch: true, EnableIPv6: true, StunServers: []string{"stun.example.net:3478", "203.0.113.5:3478"}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := " " + strings.Join(args, " ") + " "
+	if !strings.Contains(s, " --disable-sym-hole-punching false ") {
+		t.Fatalf("sym punch not enabled: %s", s)
+	}
+	if !strings.Contains(s, " --disable-ipv6 false ") {
+		t.Fatalf("ipv6 not enabled: %s", s)
+	}
+	for _, server := range []string{"stun.example.net:3478", "203.0.113.5:3478"} {
+		if !strings.Contains(s, " "+server+" ") {
+			t.Fatalf("stun server %q missing: %s", server, s)
+		}
+	}
+	if v, ok := flagValue(args, "--disable-relay-data"); !ok || v != "true" {
+		t.Fatalf("relay data must stay disabled, got %q", v)
+	}
+	// STUN-only (no P2P) must not silently enable P2P or drop --no-listener.
+	args, e = r.ArgsWithProfile(2, P2PProfile{StunServers: []string{"203.0.113.5:3478"}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s = " " + strings.Join(args, " ") + " "
+	if !strings.Contains(s, " --no-listener ") || !strings.Contains(s, " --disable-p2p true ") {
+		t.Fatalf("STUN-only profile changed the baseline transport: %s", s)
+	}
+	if !strings.Contains(s, " --stun-servers 203.0.113.5:3478 ") {
+		t.Fatalf("stun list missing: %s", s)
+	}
+}
+
+// The hub role is the only one allowed to relay data for other peers.
+func TestHubFlagsRelayData(t *testing.T) {
+	r := testRoom(t)
+	hub := " " + strings.Join(r.HubFlags(), " ") + " "
+	if !strings.Contains(hub, " --disable-relay-data false ") {
+		t.Fatalf("hub must allow relay data: %s", hub)
+	}
+	if !strings.Contains(hub, " --private-mode true ") || !strings.Contains(hub, " --secure-mode true ") {
+		t.Fatalf("hub lost baseline safety: %s", hub)
+	}
+	if strings.Contains(hub, " --disable-relay-data true ") {
+		t.Fatalf("hub must not disable relay data: %s", hub)
+	}
+}
+
+// Unknown seats must still be rejected before any flag is built.
+func TestProfileSeatValidation(t *testing.T) {
+	r := testRoom(t)
+	for _, seat := range []int{0, 9, -1} {
+		if _, e := r.ArgsWithProfile(seat, P2PProfile{EnableP2P: true}); e == nil {
+			t.Fatalf("seat %d accepted", seat)
+		}
+	}
+}
+
 // A P2P peer row must not be reported as "待确认" (the 2.0.3 blind spot),
 // and a row without an address must never be read as a peer.
 func TestPeerStatusP2P(t *testing.T) {

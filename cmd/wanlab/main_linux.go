@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"net"
 	"net/netip"
@@ -170,16 +171,29 @@ func client(peer netip.Addr) bool {
 	return found[0] > 0 && found[1] > 0 && n == count && dup == 0 && corrupt == 0
 }
 func main() {
-	if len(os.Args) != 3 {
-		panic("host|client 1|2 (remote seat)")
+	p2p := flag.Bool("p2p", false, "experimental EasyTier P2P switch (default off; baseline is pure QUIC relay)")
+	ipv6 := flag.Bool("ipv6", false, "experimental IPv6 flag: also use IPv6 candidates (requires -p2p; default off)")
+	sym := flag.Bool("sym", false, "experimental symmetric-NAT punch (requires -p2p; off by default)")
+	stun := flag.String("stun", "", "comma-separated STUN servers for the experimental P2P mode")
+	flag.Parse()
+	args := flag.Args()
+	if len(args) != 2 {
+		panic("wanlab [-p2p] [-ipv6] [-sym] [-stun a:3478,b:3478] host|client 1|2 (remote seat)")
 	}
-	if os.Args[2] != "1" && os.Args[2] != "2" {
+	if args[1] != "1" && args[1] != "2" {
 		panic("invalid seat")
 	}
-	peer := netip.MustParseAddr("10.216.73." + os.Args[2])
-	if os.Args[1] == "host" {
+	// The lab keeps the same profile gate as the client: -ipv6 only matters
+	// when the experimental P2P switch is on, so the pure relay baseline stays
+	// byte-for-byte identical unless -p2p is passed.
+	if (*ipv6 || *sym || *stun != "") && !*p2p {
+		fmt.Fprintln(os.Stderr, "note: -ipv6/-sym/-stun ignored without -p2p (baseline keeps --disable-ipv6 true, --disable-sym-hole-punching true, --stun-servers empty)")
+	}
+	fmt.Printf("profile: p2p=%v ipv6=%v sym=%v stun=%q\n", *p2p, *ipv6, *sym, *stun)
+	peer := netip.MustParseAddr("10.216.73." + args[1])
+	if args[0] == "host" {
 		host(peer)
-	} else if os.Args[1] != "client" || !client(peer) {
+	} else if args[0] != "client" || !client(peer) {
 		os.Exit(1)
 	}
 }

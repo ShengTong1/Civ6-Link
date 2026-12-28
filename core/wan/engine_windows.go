@@ -160,7 +160,10 @@ func freeRPC() (string, error) {
 	return l.Addr().String(), nil
 }
 func windowsArgs(r Room, seat int, rpc string) ([]string, error) {
-	args, e := r.Args(seat)
+	return windowsArgsProfile(r, seat, rpc, P2PProfile{})
+}
+func windowsArgsProfile(r Room, seat int, rpc string, p P2PProfile) ([]string, error) {
+	args, e := r.ArgsWithProfile(seat, p)
 	if e != nil {
 		return nil, e
 	}
@@ -213,6 +216,12 @@ func jobFor(p *os.Process) (windows.Handle, error) {
 	return j, nil
 }
 func Connect(parent context.Context, room Room, seat int, update func(string)) error {
+	return ConnectProfile(parent, room, seat, P2PProfile{}, update)
+}
+
+// ConnectProfile is Connect with the experimental P2P switch. A zero profile
+// is the shipped pure QUIC relay connection.
+func ConnectProfile(parent context.Context, room Room, seat int, p P2PProfile, update func(string)) error {
 	if !Elevated() {
 		return errors.New("创建虚拟网卡需要 Windows 管理员权限。")
 	}
@@ -223,7 +232,7 @@ func Connect(parent context.Context, room Room, seat int, update func(string)) e
 	if e != nil {
 		return e
 	}
-	args, e := windowsArgs(room, seat, rpc)
+	args, e := windowsArgsProfile(room, seat, rpc, p)
 	if e != nil {
 		return e
 	}
@@ -253,9 +262,17 @@ func Connect(parent context.Context, room Room, seat int, update func(string)) e
 	missingSince := start
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
+	expand := p.EnableP2P || p.EnableSymPunch || p.EnableIPv6 || len(p.StunServers) > 0
+	var fallback *exec.Cmd
+	var fallbackDone chan struct{}
+	fallbackDecided := false
 	for {
 		select {
 		case <-ctx.Done():
+			if fallback != nil {
+				_ = fallback.Process.Kill()
+				<-fallbackDone
+			}
 			if parent.Err() != nil {
 				return nil
 			}
@@ -269,6 +286,16 @@ func Connect(parent context.Context, room Room, seat int, update func(string)) e
 			}
 			return errors.New("网络组件已退出，请检查是否有同名网卡或驱动权限问题。")
 		case <-tick.C:
+			if fallback != nil {
+				select {
+				case <-fallbackDone:
+					if parent.Err() != nil {
+						return nil
+					}
+					return errors.New("回退后的网络组件已退出，请检查是否有同名网卡或驱动权限问题。")
+				default:
+				}
+			}
 			ready := linkUp(seat)
 			expired := adapterExpired(&missingSince, time.Now(), ready)
 			if !ready {
@@ -293,7 +320,27 @@ func Connect(parent context.Context, room Room, seat int, update func(string)) e
 				}
 				continue
 			}
-			update(status.Text(seat))
+			if expand && !fallbackDecided && fallback == nil && status.DirectPeers() == 0 && time.Since(start) >= 30*time.Second {
+				// Experimental P2P is on but no peer has a direct path after
+				// the grace window: restart the engine with the pure QUIC relay
+				// baseline once so the room keeps working.
+				fallbackDecided = true
+				if args, e2 := windowsArgsProfile(room, seat, rpc, P2PProfile{}); e2 == nil {
+					c2 := command(ctx, dir, core, args...)
+					c2.Env = append(c2.Env, room.CredentialEnv())
+					if e3 := c2.Start(); e3 == nil {
+						fallback = c2
+						fallbackDone = make(chan struct{})
+						go func(cmd *exec.Cmd, done chan struct{}) { _ = cmd.Wait(); close(done) }(c2, fallbackDone)
+						update("P2P 直连未建立，已回退到纯中继基线…")
+					}
+				}
+			}
+			if fallback != nil {
+				update("已回退到纯中继基线（P2P 未建立）。\r\n" + status.Text(seat))
+			} else {
+				update(status.Text(seat))
+			}
 		}
 	}
 }

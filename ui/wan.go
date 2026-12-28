@@ -124,6 +124,7 @@ func RunNetwork(smoke bool) error {
 	var code *walk.LineEdit
 	var status *walk.TextEdit
 	var seats *walk.ComboBox
+	var p2p *walk.CheckBox
 	var toggle, paste *walk.PushButton
 	var stop context.CancelFunc
 	var finished chan struct{}
@@ -131,6 +132,13 @@ func RunNetwork(smoke bool) error {
 	defer closeWin()
 	show := func(msg string) { status.SetText(msg) }
 	idle := "请输入房主的 CL2 邀请码。连接时会创建 CivLink2 网卡，关闭此窗口将断开网络。"
+	profile := func() wan.P2PProfile {
+		p := wan.P2PProfile{}
+		if p2p != nil && p2p.Checked() {
+			p.EnableP2P = true
+		}
+		return p
+	}
 	preview := func() {
 		if code == nil || status == nil || toggle == nil || stop != nil {
 			return
@@ -165,12 +173,15 @@ func RunNetwork(smoke bool) error {
 		code.SetEnabled(false)
 		seats.SetEnabled(false)
 		paste.SetEnabled(false)
+		if p2p != nil {
+			p2p.SetEnabled(false)
+		}
 		toggle.SetText("断开")
 		show("正在验证组网组件并创建虚拟网卡…")
 		finished = make(chan struct{})
 		go func(done chan struct{}) {
 			defer close(done)
-			result := wan.Connect(sub, room, seat, func(msg string) {
+			result := wan.ConnectProfile(sub, room, seat, profile(), func(msg string) {
 				if sub.Err() == nil {
 					mw.Synchronize(func() {
 						if sub.Err() == nil {
@@ -193,6 +204,9 @@ func RunNetwork(smoke bool) error {
 				code.SetEnabled(true)
 				seats.SetEnabled(true)
 				paste.SetEnabled(true)
+				if p2p != nil {
+					p2p.SetEnabled(true)
+				}
 				if result != nil {
 					show(result.Error())
 				} else {
@@ -215,7 +229,9 @@ func RunNetwork(smoke bool) error {
 			preview()
 		}}),
 		bar(Label{Text: "我的座位"}, ComboBox{AssignTo: &seats, Model: seatNames, StretchFactor: 1}, PushButton{AssignTo: &toggle, Text: "连接", MinSize: Size{Width: 120, Height: 32}, OnClicked: click}),
-		readBox(&status, 135), note("座位来自 CL2 路由表。节点延迟只反映本机到中继的线路，无法确认好友已进房。"),
+		CheckBox{AssignTo: &p2p, Text: "实验：尝试 P2P 直连（默认关闭，失败自动回退中继）", Checked: false},
+		note("开启后会移除 --no-listener 并允许 UDP 打洞；仍保持私有模式、加密、端口白名单，且本机不替他人转发数据。若约 30 秒内没有直连对端，会自动回到纯中继基线。"),
+		readBox(&status, 135), note("座位来自 CL2 路由表。节点延迟只反映本机到中继的线路，无法确认好友已进房。开启实验开关且打洞成功时，对应座位显示「直连」。"),
 	}}
 	if e := win.Create(); e != nil {
 		return e
@@ -238,7 +254,12 @@ func RunNetwork(smoke bool) error {
 		if !toggle.Enabled() || seats.CurrentIndex() != 7 || !strings.Contains(status.Text(), "192.0.2.1") {
 			return errors.New("有效邀请预览或座位选择失败")
 		}
-		fmt.Println("PASS: network window, invalid invite blocked, valid invitation preview, seat 8")
+		// The experimental P2P switch must be present, default off, and carry
+		// the explanatory label. It is only read when connecting.
+		if p2p == nil || p2p.Checked() || !strings.Contains(p2p.Text(), "实验") || !strings.Contains(p2p.Text(), "默认关闭") {
+			return errors.New("组网窗口缺少默认关闭的实验 P2P 开关")
+		}
+		fmt.Println("PASS: network window, invalid invite blocked, valid invitation preview, seat 8, experimental P2P off by default")
 		return nil
 	}
 	mw.Closing().Attach(func(_ *bool, _ walk.CloseReason) { closeWin() })

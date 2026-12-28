@@ -87,6 +87,25 @@ $env:GOOS='windows'
 
 跨网模式依赖外部 EasyTier 组件与私有云节点。原客户端和上游源码原样留存。
 
+## M0 / M1（并列双主轨与 P2P 实验开关）
+
+M0：
+
+- 首页与「开始联机」页并列展示路线 A（CL2 / EasyTier，免注入）与路线 B（injciv6 注入）；选择会保存到 `%LOCALAPPDATA%\CivLink\route.txt`。
+- 互斥守卫（`ui/route.go`）：启动 A 前确认 `hookdll64.dll` 未在内核/游戏进程中（快照 `DllState` 或注入器 `status`）；启动 B 前确认 `easytier-core.exe` 不在运行、Wintun 虚拟网卡未安装。被阻止时给出具名原因。
+- 「开始联机」注入区接入 `core/ipc` 的只读快照，显示 `DllState`、`PatchSummary`（NetIntro / ENet / 广播中继 AOB 命中或未命中）与对端线路（P2P / 中继 / 房主直连 / 原生局域网）。非管理员会在尝试注入前就提示需要管理员，且注入/移除按钮保持禁用。
+- 注入组件 SHA-256：`core/inject` 在每次 `status/inject/remove` 前校验 `hookdll64.dll` 与 `CivLinkInject.exe`；哈希由 `scripts/build-inject.ps1` 生成 `build/inject-sha256.txt`，`scripts/package.ps1` 用 `-ldflags -X civlink/core/inject.dllSHA=… -X civlink/core/inject.toolSHA=…` 写进 `CivLink.exe`。开发构建未绑定哈希时直接拒绝。
+- `core/wan.Status()` 识别 P2P 对端（`cost == "p2p" && ipv4 != ""` → 「直连」），并忽略没有地址的 P2P 行。
+
+M1（全部默认关闭，零值等于 2.0.3 纯 QUIC 中继基线）：
+
+- `wan.P2PProfile{EnableP2P, EnableSymPunch, EnableIPv6, StunServers}` + `Room.ArgsWithProfile(seat, profile)`；`Args(seat)` 等价于零值 profile，`TestProfileZeroIsBaseline` 断言逐字节一致且保留 `--no-listener`。
+- 开启 `EnableP2P` 仅移除 `--no-listener`，把 `--disable-p2p` / `--disable-udp-hole-punching` 设为 `false`，并加入 `--latency-first true`；`--disable-relay-data true`、`--private-mode true`、`--secure-mode true`、`--disable-upnp true`、`--manual-routes` 与端口白名单始终保留。`--disable-sym-hole-punching true` 默认保持；`EnableSymPunch` 才会放开。`EnableIPv6` 才会把 `--disable-ipv6` 设为 `false`。
+- 只有云端节点角色 `Room.HubFlags()` 允许 `--disable-relay-data false`，客户端路径没有任何入口可以放开转发。
+- 组网窗口新增默认不勾选的「实验：尝试 P2P 直连」；开启后在约 30 秒内没有直连对端时会用纯中继基线重启引擎一次并提示已回退。
+- `cmd/netlab`、`cmd/wanlab` 增加 `-p2p`、`-ipv6`、`-sym`、`-stun`；`-ipv6` 在未开 `-p2p` 时被忽略并给出说明。`netlab -profile-only` 只打印生成的参数，便于离线对照。
+- 已用 WSL2 Ubuntu 内的 Linux `easytier-core` 2.7.2 对三组参数跑 `--check-config`（`--no-tun true`，不建设备）：基线、`-p2p`、`-p2p -ipv6 -sym -stun …` 均 rc=0；负对照（未知参数）rc=2。未进行任何公网 P2P / IPv6 真机对照。
+
 ## 2.0.3 注入、Hook 与引擎补丁
 
 新增 `native/injciv6/`：从 injciv6 v0.4.1 移植 hookdll.cpp、fkhook.cpp、overlay_engine.cpp、enginepatch.cpp、icv6_config.cpp、icv6_ipc.cpp、icv6_log.cpp、inject.cpp 与 inc 头文件，并加入 MinHook 源码；另提供 `CivLinkInject.exe` 作为注入/卸载命令行工具。使用 Zig 0.13.0 的 x86_64-windows-gnu 目标构建 `hookdll64.dll` 与 `CivLinkInject.exe`。
