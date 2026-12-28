@@ -165,6 +165,13 @@ static int test_send_recv_loopback() {
     CHECK(getsockname(recv_s, (sockaddr *)&bind_addr, &blen) == 0);
 
     const char *msg = "pinned-hello";
+    ResolvedNIC wrong = r;
+    wrong.if_index4 = 0xffffffff;
+    CHECK(SendPinned(send_s, 4, wrong, (sockaddr *)&bind_addr, sizeof(bind_addr), (const uint8_t *)msg,
+                     (int)strlen(msg)) == SOCKET_ERROR);
+    CHECK(WSAGetLastError() == WSAENETUNREACH);
+    DWORD timeout = 2000;
+    CHECK(setsockopt(recv_s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout)) == 0);
     int sent = SendPinned(send_s, 4, r, (sockaddr *)&bind_addr, sizeof(bind_addr), (const uint8_t *)msg,
                           (int)strlen(msg));
     CHECK(sent == (int)strlen(msg));
@@ -207,6 +214,8 @@ static int test_meta_matches_pure() {
 
     RecvMeta wrong_if = ok;
     wrong_if.if_index = 6;
+    CHECK(!MetaMatches(r, 4, wrong_if));
+    wrong_if.if_index = 0;
     CHECK(!MetaMatches(r, 4, wrong_if));
 
     RecvMeta wrong_dst = ok;

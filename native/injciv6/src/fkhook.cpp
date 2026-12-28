@@ -217,8 +217,8 @@ static bool nic_pinned_failed() {
 }
 
 /* Send one datagram honoring the NIC policy. In auto mode this is exactly the
- * legacy o_sendto path. In pinned mode it uses WSASendMsg with pktinfo for the
- * exact source/interface; a failure is counted and reported (never falls back). */
+ * legacy o_sendto path. In pinned mode SendPinned checks the route before
+ * WSASendMsg with pktinfo. A failure is counted and returned to the caller. */
 static int nic_send(SOCKET s, int family, const sockaddr *to, int tolen, const uint8_t *data, int len) {
     ResolvedNIC nic;
     if (nic_pinned_active(nic)) {
@@ -636,7 +636,8 @@ static int WINAPI d_wsasendto(SOCKET s, LPWSABUF bufs, DWORD nbufs, LPDWORD sent
     size_t total = 0;
     for (DWORD i = 0; i < nbufs; i++) total += bufs[i].len;
     if (total > 65507) {
-        if (g_cloud && lookup_sock(s)) {
+        ResolvedNIC nic;
+        if (lookup_sock(s) && (g_cloud || nic_pinned_active(nic) || nic_pinned_failed())) {
             WSASetLastError(WSAEMSGSIZE);
             return SOCKET_ERROR;
         }
