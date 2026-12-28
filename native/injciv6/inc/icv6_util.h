@@ -24,23 +24,40 @@ inline uint64_t unix_ms() {
     return (t - 116444736000000000ULL) / 10000ULL;
 }
 
-/* A real (or virtual) UDP endpoint. family: 0 none, 1 IPv4, 2 IPv6 (wire encoding). */
+/* Endpoint families: 0 none, 1 IPv4, 2 IPv6, 3 local cloud route. */
 struct Endpoint {
     uint8_t family = 0;
     uint16_t port = 0; /* host order */
     uint8_t addr[16] = {0};
     uint32_t scope_id = 0; /* IPv6 only, not compared */
 
-    bool valid() const { return family == 1 || family == 2; }
+    uint32_t relay_peer_id = 0;
+
+    bool is_relay() const { return family == 3; }
+    bool valid() const { return family == 1 || family == 2 || (is_relay() && relay_peer_id != 0); }
+
+    static Endpoint relay(uint32_t peer, uint16_t logical_port = 0) {
+        Endpoint e;
+        e.family = 3;
+        e.port = logical_port;
+        e.relay_peer_id = peer;
+        return e;
+    }
     int addr_len() const { return family == 1 ? 4 : (family == 2 ? 16 : 0); }
 
     bool same_addr(const Endpoint &o) const {
-        return family == o.family && memcmp(addr, o.addr, addr_len()) == 0;
+        if (family != o.family) return false;
+        if (is_relay()) return relay_peer_id == o.relay_peer_id;
+        return memcmp(addr, o.addr, addr_len()) == 0;
     }
     bool operator==(const Endpoint &o) const { return same_addr(o) && port == o.port; }
     bool operator!=(const Endpoint &o) const { return !(*this == o); }
     bool operator<(const Endpoint &o) const {
         if (family != o.family) return family < o.family;
+        if (is_relay()) {
+            if (relay_peer_id != o.relay_peer_id) return relay_peer_id < o.relay_peer_id;
+            return port < o.port;
+        }
         int c = memcmp(addr, o.addr, 16);
         if (c != 0) return c < 0;
         return port < o.port;
@@ -108,6 +125,7 @@ struct Endpoint {
     }
 
     std::string addr_str() const {
+        if (is_relay()) return "relay/" + std::to_string(relay_peer_id);
         char buf[INET6_ADDRSTRLEN + 1] = {0};
         if (family == 1) inet_ntop(AF_INET, (void *)addr, buf, sizeof(buf));
         else if (family == 2) inet_ntop(AF_INET6, (void *)addr, buf, sizeof(buf));
@@ -117,8 +135,17 @@ struct Endpoint {
 
     std::string str() const {
         if (family == 2) return "[" + addr_str() + "]:" + std::to_string(port);
-        if (family == 1) return addr_str() + ":" + std::to_string(port);
+        if (family == 1 || is_relay()) return addr_str() + ":" + std::to_string(port);
         return "none";
+    }
+};
+
+struct EndpointHash {
+    size_t operator()(const Endpoint &e) const noexcept {
+        uint32_t hash = ((uint32_t)e.family << 16) | e.port;
+        if (e.is_relay()) return hash * 16777619u ^ e.relay_peer_id;
+        for (int i = 0; i < e.addr_len(); ++i) hash = hash * 16777619u ^ e.addr[i];
+        return hash;
     }
 };
 

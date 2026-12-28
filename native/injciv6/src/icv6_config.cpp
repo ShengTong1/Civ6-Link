@@ -172,11 +172,46 @@ bool parse_level(const std::string &v, int &out) {
     return false;
 }
 
+bool parse_relay_number(const std::string &token, uint64_t limit, uint64_t &n) {
+    if (token.empty() || (token.size() > 1 && token[0] == '0')) return false;
+    n = 0;
+    for (char c : token) {
+        if (c < '0' || c > '9' || n > (limit - (c - '0')) / 10) return false;
+        n = n * 10 + (c - '0');
+    }
+    return true;
+}
+
+bool parse_relay_pipe(std::string name, std::string &out) {
+    const std::string prefix = "\\\\.\\pipe\\";
+    if (name.size() >= prefix.size() && _strnicmp(name.c_str(), prefix.c_str(), prefix.size()) == 0)
+        name.erase(0, prefix.size());
+    if (name.empty() || name.size() > 256 - prefix.size()) return false;
+    for (unsigned char c : name)
+        if (c < 32 || c == 127 || c == '\\' || c == '/') return false;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), (int)name.size(), NULL, 0) == 0) return false;
+    out = std::move(name);
+    return true;
+}
+
+bool parse_relay_nonce(const std::string &token, std::array<uint8_t, 16> &nonce) {
+    if (token.size() != nonce.size() * 2) return false;
+    for (size_t i = 0; i < token.size(); ++i) {
+        unsigned char c = token[i];
+        int digit = c >= '0' && c <= '9' ? c - '0' : tolower(c) - 'a' + 10;
+        if (!isxdigit(c) || digit < 0 || digit > 15) return false;
+        if (i % 2 == 0) nonce[i / 2] = static_cast<uint8_t>(digit << 4);
+        else nonce[i / 2] |= static_cast<uint8_t>(digit);
+    }
+    return true;
+}
+
 bool port_ok(double d) { return d >= 1 && d <= 65535 && d == (double)(int)d; }
 
 } // namespace
 
 bool parse_config_json(const std::string &text, Config &out, std::string &err) {
+    err.clear();
     JsonReader r(text);
     /* skip UTF-8 BOM */
     if (text.size() >= 3 && (uint8_t)text[0] == 0xEF && (uint8_t)text[1] == 0xBB && (uint8_t)text[2] == 0xBF) r.i = 3;
@@ -187,6 +222,22 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
     }
     r.i++;
     Config c = out;
+    c.cloud = false;
+    c.relay = {};
+    bool cloud_requested = out.cloud;
+    bool transport_seen = false, pipe_seen = false, nonce_seen = false, generation_seen = false, pid_seen = false;
+    struct RejectCloud {
+        Config &out;
+        bool &requested;
+        bool applied = false;
+        ~RejectCloud() {
+            if (!applied && requested) {
+                out.cloud = true;
+                out.enable_p2p = false;
+                out.relay = {};
+            }
+        }
+    } reject_cloud{out, cloud_requested};
     c.bridge_discovery_base = 0; /* omission also disables Bridge discovery on reload */
     /* NIC policy fields default to auto/empty when omitted on reload. */
     c.nic_policy.clear();
@@ -217,6 +268,8 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
         std::string sv;
         double nv = 0;
         bool bv = false;
+        r.ws();
+        const size_t value_start = r.i;
         if (!r.value(k, sv, nv, bv)) { err = r.err; return false; }
 
         auto want_bool = [&](bool &dst) {
@@ -231,7 +284,34 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
         };
 
         if (key == "version") { if (k == JsonReader::K_NUM) c.version = (int)nv; }
-        else if (key == "role") {
+        else if (key == "transport") {
+            if (k != JsonReader::K_STR || (sv != "local" && sv != "cloud") || transport_seen) {
+                cloud_requested = true;
+                err = "invalid or duplicate transport (local|cloud)";
+            }
+            c.cloud = sv == "cloud";
+            cloud_requested = cloud_requested || c.cloud;
+            transport_seen = true;
+        } else if (key == "relay_pipe") {
+            if (pipe_seen || k != JsonReader::K_STR || !parse_relay_pipe(sv, c.relay.pipe))
+                err = "invalid or duplicate relay_pipe";
+            pipe_seen = true;
+        } else if (key == "relay_local_nonce") {
+            if (nonce_seen || k != JsonReader::K_STR || !parse_relay_nonce(sv, c.relay.nonce))
+                err = "invalid or duplicate relay_local_nonce";
+            nonce_seen = true;
+        } else if (key == "relay_generation" || key == "relay_broker_pid") {
+            bool &seen = key == "relay_generation" ? generation_seen : pid_seen;
+            const uint64_t limit = key == "relay_generation" ? UINT64_MAX : UINT32_MAX;
+            uint64_t value = 0;
+            if (seen || k != JsonReader::K_NUM ||
+                !parse_relay_number(text.substr(value_start, r.i - value_start), limit, value) ||
+                (key == "relay_broker_pid" && value == 0))
+                err = "invalid or duplicate " + key;
+            else if (key == "relay_generation") c.relay.generation = value;
+            else c.relay.broker_pid = (uint32_t)value;
+            seen = true;
+        } else if (key == "role") {
             if (k != JsonReader::K_STR || !parse_role(sv, c.role)) err = "invalid role (host|client)";
         } else if (key == "mode") {
             if (k != JsonReader::K_STR || !parse_mode(sv, c.mode)) err = "invalid mode (auto|ipv6|ipv4|vlan_broadcast)";
@@ -278,10 +358,20 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
             else if (k == JsonReader::K_NULL) c.nic_ipv6.clear();
             else err = "nic_ipv6 expects a string";
         }
-        /* unknown keys ignored for forward compatibility */
-        if (!err.empty()) return false;
+        /* Continue through semantic errors to recognize a cloud request in any key order. */
+    }
+    if (c.cloud && (!pipe_seen || !nonce_seen || !generation_seen || !pid_seen))
+        err = "cloud requires relay_pipe, relay_local_nonce, relay_generation and relay_broker_pid";
+    if (!err.empty()) return false;
+    if (c.cloud) {
+        c.enable_p2p = false;
+        c.vlan_broadcast_fanout = false;
+        c.bridge_discovery_base = 0;
+    } else {
+        c.relay = {};
     }
     out = c;
+    reject_cloud.applied = true;
     return true;
 }
 
@@ -343,9 +433,13 @@ std::wstring config_json_path() {
     return config_dir() + L"\\" + ICV6_CONFIG_FILE;
 }
 
-static bool read_file_utf8(const std::wstring &path, std::string &out) {
+static bool read_file_utf8(const std::wstring &path, std::string &out, bool *missing = nullptr) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (missing) {
+        const DWORD error = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        *missing = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(h, &sz) || sz.QuadPart > 1024 * 1024) {
@@ -356,7 +450,7 @@ static bool read_file_utf8(const std::wstring &path, std::string &out) {
     DWORD rd = 0;
     BOOL ok = sz.QuadPart == 0 ? TRUE : ReadFile(h, &out[0], (DWORD)sz.QuadPart, &rd, NULL);
     CloseHandle(h);
-    if (!ok) return false;
+    if (!ok || rd != static_cast<DWORD>(sz.QuadPart)) return false;
     out.resize(rd);
     return true;
 }
@@ -377,13 +471,19 @@ uint64_t config_mtime() {
 ConfigSource load_config(Config &out, std::string &err) {
     err.clear();
     std::string text;
-    if (read_file_utf8(config_json_path(), text)) {
+    bool json_missing = false;
+    if (read_file_utf8(config_json_path(), text, &json_missing)) {
         Config c = out;
         if (parse_config_json(text, c, err)) {
             out = c;
             return CFG_JSON;
         }
-        return CFG_JSON; /* err set, out untouched (last good config kept) */
+        out = c; /* previous settings, with cloud credentials cleared on rejection */
+        return CFG_JSON;
+    }
+    if (!json_missing) {
+        err = "could not read injciv6-config.json";
+        return CFG_JSON;
     }
     if (env_override().empty() && read_file_utf8(config_dir() + L"\\" + ICV6_LEGACY_CONFIG, text)) {
         Config c;
