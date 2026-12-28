@@ -35,9 +35,12 @@ func TestListenPinnedUDPAutoUnchanged(t *testing.T) {
 	}
 	buf := make([]byte, 64)
 	pc.Conn().SetReadDeadline(time.Now().Add(2 * time.Second))
-	n, _, err := pc.Conn().ReadFromUDP(buf)
+	n, _, err := pc.ReadFromPinned(buf)
 	if err != nil || string(buf[:n]) != "hello" {
 		t.Fatalf("read: n=%d err=%v", n, err)
+	}
+	if received, dropped, readErrs := pc.Stats(); received != 1 || dropped != 0 || readErrs != 0 {
+		t.Fatalf("unexpected auto stats: received=%d dropped=%d readErrs=%d", received, dropped, readErrs)
 	}
 }
 

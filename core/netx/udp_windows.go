@@ -182,16 +182,27 @@ func ListenPinnedUDP(ctx context.Context, network string, local *net.UDPAddr, ni
 	return p, nil
 }
 
-// ReadFromPinned 读取一个数据报，并解析入口元数据后校验：
+// ReadFromPinned 读取一个数据报。自动模式直接接收，固定模式解析入口元数据后校验：
 //   - 入口 ifIndex 必须等于所选网卡的对应族 ifIndex；
 //   - 本地目的地址必须属于所选网卡（单播严格匹配所选源地址）。
 //
 // 不匹配或缺元数据的包被丢弃并计数，函数继续等待下一个包，直到读到合法包或出错。
-// 使用 net.UDPConn.ReadMsgUDP，遵守 SetReadDeadline，避免阻塞无法取消。
+// 两种模式均遵守 SetReadDeadline。
 // 返回远端地址、负载长度。buf 承载负载。
 func (p *PinnedConn) ReadFromPinned(buf []byte) (n int, from *net.UDPAddr, err error) {
 	if p.conn == nil {
 		return 0, nil, net.ErrClosed
+	}
+	if p.nic == nil {
+		n, from, err = p.conn.ReadFromUDP(buf)
+		p.mu.Lock()
+		if err != nil {
+			p.readErrs++
+		} else {
+			p.received++
+		}
+		p.mu.Unlock()
+		return n, from, err
 	}
 	// 控制缓冲：足够容纳一个 pktinfo 结构 + cmsghdr。
 	oob := make([]byte, 128)
