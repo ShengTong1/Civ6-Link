@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"civlink/core/netx"
 )
 
 // BridgeStats is a point-in-time snapshot of Bridge counters.
@@ -74,6 +76,7 @@ type Bridge struct {
 	hostDiscTargets []*net.UDPAddr
 
 	wan       *net.UDPConn
+	wanPinned *netx.PinnedConn // non-nil when cfg.WANInterface pins the WAN socket
 	dataConn  *net.UDPConn
 	discConns []*net.UDPConn
 
@@ -152,16 +155,39 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 // Start binds sockets, spawns background workers and (when RequireRelay) waits
 // until the initial relay registration is acknowledged.
 func (b *Bridge) Start() error {
-	wanAddr, err := net.ResolveUDPAddr("udp", b.cfg.WANBind)
-	if err != nil {
-		return fmt.Errorf("invalid WANBind: %w", err)
-	}
-	b.wan, err = net.ListenUDP("udp", wanAddr)
-	if err != nil {
-		return fmt.Errorf("bind WAN socket: %w", err)
+	if b.cfg.WANInterface != nil {
+		// 固定网卡：在所选网卡上绑定 WAN socket（设置单播出口 + pktinfo + 源地址）。
+		// 失败直接报错，绝不回退到 auto。
+		network := "udp4"
+		var local *net.UDPAddr
+		if b.cfg.WANInterface.HasIPv4() {
+			network = "udp4"
+			local = &net.UDPAddr{IP: net.IP(b.cfg.WANInterface.IPv4.AsSlice()), Port: 0}
+		} else if b.cfg.WANInterface.HasIPv6() {
+			network = "udp6"
+			local = &net.UDPAddr{IP: net.IP(b.cfg.WANInterface.IPv6.AsSlice()), Port: 0}
+		} else {
+			return fmt.Errorf("固定网卡没有可用地址，无法建立 WAN socket")
+		}
+		pc, err := netx.ListenPinnedUDP(b.ctx, network, local, b.cfg.WANInterface)
+		if err != nil {
+			return fmt.Errorf("固定网卡 WAN socket 绑定失败：%w", err)
+		}
+		b.wanPinned = pc
+		b.wan = pc.Conn()
+	} else {
+		wanAddr, err := net.ResolveUDPAddr("udp", b.cfg.WANBind)
+		if err != nil {
+			return fmt.Errorf("invalid WANBind: %w", err)
+		}
+		b.wan, err = net.ListenUDP("udp", wanAddr)
+		if err != nil {
+			return fmt.Errorf("bind WAN socket: %w", err)
+		}
 	}
 	_ = b.wan.SetReadBuffer(4 << 20)
 	_ = b.wan.SetWriteBuffer(2 << 20)
+	var err error
 	if b.cfg.Role == RoleClient {
 		ip := net.ParseIP(b.cfg.DataBind)
 		b.dataConn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: int(b.cfg.DataPort)})
@@ -437,7 +463,15 @@ func (b *Bridge) wanLoop() {
 	buf := make([]byte, 65536)
 	for {
 		_ = b.wan.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-		n, from, err := b.wan.ReadFromUDP(buf)
+		var n int
+		var from *net.UDPAddr
+		var err error
+		if b.wanPinned != nil {
+			// 固定网卡：校验入口索引与本地目的，丢弃错口/错目的的包。
+			n, from, err = b.wanPinned.ReadFromPinned(buf)
+		} else {
+			n, from, err = b.wan.ReadFromUDP(buf)
+		}
 		if err != nil {
 			if b.ctx.Err() != nil {
 				return
@@ -757,6 +791,14 @@ func (b *Bridge) localCandidates() []*net.UDPAddr {
 	}
 	wanLocal, ok := b.wan.LocalAddr().(*net.UDPAddr)
 	if !ok || wanLocal.Port <= 0 {
+		return out
+	}
+	if b.cfg.WANInterface != nil {
+		// 固定网卡：只公布所选网卡上的地址，绝不公布其它网卡。
+		if wanLocal.IP != nil && !wanLocal.IP.IsUnspecified() {
+			c := *wanLocal
+			out = append(out, &c)
+		}
 		return out
 	}
 	if wanLocal.IP != nil && !wanLocal.IP.IsUnspecified() {

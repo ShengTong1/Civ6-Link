@@ -8,6 +8,8 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	"civlink/core/netx"
 )
 
 const (
@@ -136,6 +138,13 @@ type BridgeConfig struct {
 	DirectIdleTimeout time.Duration
 
 	WANBind string // WAN UDP socket bind address (default "0.0.0.0:0"; use "127.0.0.1:0" for loopback tests)
+
+	// WANInterface, when non-nil, pins the WAN UDP socket to the selected NIC:
+	// the socket sets IP_UNICAST_IF/IPV6_UNICAST_IF and pktinfo before bind, binds
+	// to the selected source address, and filters ingress by ifIndex/local dest.
+	// nil keeps the legacy WANBind behavior (auto, fully compatible). A pinned
+	// failure is a hard error; it never silently falls back to auto.
+	WANInterface *netx.ResolvedNIC
 
 	// Guest-side loopback listeners facing local hookdll64.dll.
 	DataBind     string // default "127.0.0.1"
