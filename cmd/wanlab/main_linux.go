@@ -20,6 +20,8 @@ const game = 62056
 const discovery = 62900
 const count = 200
 
+var sizes = [...]int{32, 96, 512, 1104, 1280}
+
 func must(e error) {
 	if e != nil {
 		panic(e)
@@ -97,7 +99,7 @@ func host(peer netip.Addr) {
 	}
 	fmt.Printf("host replies=%d\n", total)
 }
-func size(i int) int { return []int{32, 96, 512, 1104, 1280}[i%5] }
+func size(i int) int { return sizes[i%len(sizes)] }
 func client(peer netip.Addr) bool {
 	lobby := socket(0)
 	defer lobby.Close()
@@ -127,10 +129,12 @@ func client(peer netip.Addr) bool {
 	var ts [count]time.Time
 	var seen [count]bool
 	var rtts []time.Duration
-	dup, corrupt, large := 0, 0, 0
+	dup, corrupt, payloadBytes := 0, 0, 6*96+32
+	var receivedBySize [len(sizes)]int
 	for i := 0; i < count; i++ {
 		ts[i] = time.Now()
 		send(session, dest, frame('q', i, size(i)))
+		payloadBytes += size(i)
 		deadline := ts[i].Add(50 * time.Millisecond)
 		if i == count-1 {
 			deadline = ts[i].Add(2500 * time.Millisecond)
@@ -154,20 +158,21 @@ func client(peer netip.Addr) bool {
 				continue
 			}
 			seen[j] = true
-			if n == 1280 {
-				large++
-			}
+			receivedBySize[j%len(sizes)]++
 			rtts = append(rtts, time.Since(ts[j]))
 		}
 	}
 	send(session, dest, frame('x', count, 32))
 	slices.Sort(rtts)
 	n := len(rtts)
-	fmt.Printf("session=%d/%d large=%d/40 duplicates=%d corrupt=%d", n, count, large, dup, corrupt)
+	fmt.Printf("session=%d/%d large=%d/40 duplicates=%d corrupt=%d", n, count, receivedBySize[len(sizes)-1], dup, corrupt)
 	if n > 0 {
-		fmt.Printf(" p50=%v p95=%v", rtts[(n-1)/2], rtts[(n*95+99)/100-1])
+		fmt.Printf(" p50=%v p95=%v max=%v", rtts[(n-1)/2], rtts[(n*95+99)/100-1], rtts[n-1])
 	}
-	fmt.Println()
+	fmt.Printf(" lost=%d retransmits=0 payload_bytes_sent=%d\n", count-n, payloadBytes)
+	for i, size := range sizes {
+		fmt.Printf("payload_size=%d replies=%d/%d\n", size, receivedBySize[i], count/len(sizes))
+	}
 	return found[0] > 0 && found[1] > 0 && n == count && dup == 0 && corrupt == 0
 }
 func main() {
@@ -176,6 +181,7 @@ func main() {
 	sym := flag.Bool("sym", false, "experimental symmetric-NAT punch (requires -p2p; off by default)")
 	stun := flag.String("stun", "", "comma-separated STUN servers for the experimental P2P mode")
 	flag.Parse()
+	fmt.Printf("start=%s\n", time.Now().UTC().Format(time.RFC3339Nano))
 	args := flag.Args()
 	if len(args) != 2 {
 		panic("wanlab [-p2p] [-ipv6] [-sym] [-stun a:3478,b:3478] host|client 1|2 (remote seat)")
@@ -193,7 +199,11 @@ func main() {
 	peer := netip.MustParseAddr("10.216.73." + args[1])
 	if args[0] == "host" {
 		host(peer)
-	} else if args[0] != "client" || !client(peer) {
+	} else if args[0] != "client" {
+		panic("role must be host or client")
+	} else if !client(peer) {
+		fmt.Printf("end=%s\n", time.Now().UTC().Format(time.RFC3339Nano))
 		os.Exit(1)
 	}
+	fmt.Printf("end=%s\n", time.Now().UTC().Format(time.RFC3339Nano))
 }
