@@ -134,7 +134,21 @@ func (a *app) refreshInject() {
 func (a *app) buildInjectConfig() (inject.Config, error) {
 	p := &a.play
 	patch := p.injectPatch == nil || p.injectPatch.Checked()
-	return directInjectConfig(p.injectRole.CurrentIndex() == 1, p.injectHost.Text(), patch)
+	c, err := directInjectConfig(p.injectRole.CurrentIndex() == 1, p.injectHost.Text(), patch)
+	if err != nil {
+		return c, err
+	}
+	// Apply the persisted NIC selection (auto = unchanged).
+	applyNICToInjectConfig(&c, a.currentNICSelection())
+	if err := c.Validate(); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+// currentNICSelection loads the persisted NIC selection (auto when absent).
+func (a *app) currentNICSelection() nicSelection {
+	return loadNICSelection(nicConfigPath())
 }
 
 func directInjectConfig(host bool, address string, patch bool) (inject.Config, error) {

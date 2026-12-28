@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,6 +108,12 @@ type Config struct {
 	MtuClamp1200        bool   `json:"mtu_clamp_1200"`
 	LogLevel            int    `json:"log_level"`
 	ConfigSeq           uint32 `json:"config_seq"`
+	// NIC policy (default auto = no constraint, backward compatible).
+	// nic_policy: "auto" | "pinned"; nic_adapter_id: interface GUID; nic_ipv4/nic_ipv6 optional.
+	NICPolicy    string `json:"nic_policy,omitempty"`
+	NICAdapterID string `json:"nic_adapter_id,omitempty"`
+	NICIPv4      string `json:"nic_ipv4,omitempty"`
+	NICIPv6      string `json:"nic_ipv6,omitempty"`
 }
 
 // DefaultConfig returns the defaults used by injciv6 v0.4.1.
@@ -154,7 +161,36 @@ func (c Config) Validate() error {
 	if len(c.HostAddress) > 255 || strings.ContainsAny(c.HostAddress, "\r\n\t ") {
 		return errors.New("房主地址格式无效")
 	}
+	if err := c.validateNIC(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validateNIC checks the NIC policy fields. Empty mode means auto.
+func (c Config) validateNIC() error {
+	switch c.NICPolicy {
+	case "", "auto":
+		// auto: no constraint; ignore any stray id/addresses.
+		return nil
+	case "pinned":
+		if strings.TrimSpace(c.NICAdapterID) == "" {
+			return errors.New("固定网卡模式必须选择网卡")
+		}
+		if c.NICIPv4 != "" {
+			if ap, err := netip.ParseAddr(strings.TrimSpace(c.NICIPv4)); err != nil || !ap.Is4() {
+				return errors.New("固定网卡的 IPv4 地址无效")
+			}
+		}
+		if c.NICIPv6 != "" {
+			if ap, err := netip.ParseAddr(strings.TrimSpace(c.NICIPv6)); err != nil || !ap.Is6() {
+				return errors.New("固定网卡的 IPv6 地址无效")
+			}
+		}
+		return nil
+	default:
+		return errors.New("网卡策略只能是 auto 或 pinned")
+	}
 }
 
 // ConfigPath is the same location injciv6 itself uses: the directory of the

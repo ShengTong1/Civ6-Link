@@ -278,6 +278,16 @@ func (a *app) doBridgeInject(g inject.Game, tool inject.Tool) {
 		role = bridge.RoleHost
 	}
 	cfg, dll := bridgeConfigs(role, invite, p.injectPatch.Checked())
+	// Apply the persisted NIC selection: auto leaves everything unchanged;
+	// pinned pins the Bridge WAN socket and the DLL managed channels.
+	sel := a.currentNICSelection()
+	applyNICToInjectConfig(&dll, sel)
+	resolved, rerr := resolveNICSelection(sel)
+	if rerr != nil {
+		a.say("网卡选择无效：" + rerr.Error())
+		return
+	}
+	cfg.WANInterface = resolved
 	p.injecting = true
 	p.injectBtn.SetEnabled(false)
 	p.injectRemove.SetEnabled(false)

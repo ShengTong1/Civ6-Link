@@ -17,12 +17,22 @@ import (
 
 const (
 	IPCMagic      = 0x36564349
-	IPCABIVersion = 2
+	IPCABIVersion = 3 // v3 adds NIC status; v2 (same layout minus NIC fields) still accepted
 	MaxPeers      = 32
 	LogLines      = 32
 	LogLineLen    = 160
 	StateSize     = 10304
 	PeerSize      = 128
+)
+
+// NIC 策略状态（v3）
+const (
+	NICModeAuto   = 0
+	NICModePinned = 1
+
+	NICStatusUnknown = 0
+	NICStatusOK      = 1
+	NICStatusFailed  = 2
 )
 
 // DLL 状态
@@ -137,9 +147,17 @@ type rawState struct {
 	HostAddress       [128]byte
 	LogPath           [520]byte
 	LastErrorMsg      [256]byte
-	Reserved2         [24]byte
-	Peers             [MaxPeers]rawPeer
-	LogLinesBuf       [LogLines][LogLineLen]byte
+	// NIC 状态块（v3），占用原 reserved2[24]（偏移 1064）。
+	NICMode      uint8  // 1064
+	NICStatus    uint8  // 1065
+	NICReserved0 uint16 // 1066
+	NICIfIndex4  uint32 // 1068
+	NICIfIndex6  uint32 // 1072
+	NICDrops     uint32 // 1076
+	NICSendFail  uint32 // 1080
+	NICNoMeta    uint32 // 1084
+	Peers        [MaxPeers]rawPeer
+	LogLinesBuf  [LogLines][LogLineLen]byte
 }
 
 // 编译期布局校验（任一不等都会编译失败）
@@ -210,6 +228,16 @@ type Snapshot struct {
 	Peers             []Peer
 	Log               []string // 旧→新
 	Alive             bool     // DLL 心跳在 3 秒内
+
+	// NIC 状态（v3）。NICAvailable 为 false 表示旧版 DLL（ABI v2）无网卡指标。
+	NICAvailable bool
+	NICMode      int
+	NICStatus    int
+	NICIfIndex4  uint32
+	NICIfIndex6  uint32
+	NICDrops     uint64
+	NICSendFail  uint64
+	NICNoMeta    uint64
 }
 
 // Has 判断 flag
@@ -313,6 +341,17 @@ func decode(r *rawState) *Snapshot {
 		Relayed: r.RelayedPackets, Direct: r.DirectPackets, Fanout: r.FanoutPackets, Dropped: r.DroppedPackets,
 		DllVersion: r.DllVersion, HostRTT: -1, GamePort: int(r.GamePort), LobbyPort: int(r.LobbyPort),
 		HostAddress: cstr(r.HostAddress[:]), LogPath: cstr(r.LogPath[:]), LastError: cstr(r.LastErrorMsg[:]),
+	}
+	// NIC 指标仅在 ABI v3 及以上的 DLL 中有效。
+	if r.AbiVersion >= 3 {
+		s.NICAvailable = true
+		s.NICMode = int(r.NICMode)
+		s.NICStatus = int(r.NICStatus)
+		s.NICIfIndex4 = r.NICIfIndex4
+		s.NICIfIndex6 = r.NICIfIndex6
+		s.NICDrops = uint64(r.NICDrops)
+		s.NICSendFail = uint64(r.NICSendFail)
+		s.NICNoMeta = uint64(r.NICNoMeta)
 	}
 	if r.StartTimeUnixMs > 0 {
 		s.StartTime = time.UnixMilli(int64(r.StartTimeUnixMs))
@@ -434,7 +473,9 @@ func (sr *StateReader) Read(pid uint32) (*Snapshot, error) {
 		sr.closeLocked()
 		return nil, errors.New("DLL 状态数据无效")
 	}
-	if src.AbiVersion != IPCABIVersion || src.StructSize < StateSize {
+	// 接受 ABI v2（旧 DLL，无网卡指标）与 v3（新 DLL，含网卡指标）。
+	// 两者布局大小相同（10304），v3 仅把 reserved2[24] 复用为网卡状态块。
+	if (src.AbiVersion != 2 && src.AbiVersion != 3) || src.StructSize < StateSize {
 		return nil, fmt.Errorf("DLL 版本(ABI %d)与助手(ABI %d)不匹配，请使用同一发布包中的文件", src.AbiVersion, IPCABIVersion)
 	}
 	seqp := &src.Seq

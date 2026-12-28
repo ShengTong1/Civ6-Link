@@ -284,6 +284,11 @@ type DLLConfig struct {
 	ConfigSeq           uint32 `json:"config_seq"`
 	DebugDropDirect     bool   `json:"debug_drop_direct,omitempty"`
 	DebugBlockP2P       bool   `json:"debug_block_p2p,omitempty"`
+	// NIC policy (default auto). See core/inject.Config.
+	NICPolicy    string `json:"nic_policy,omitempty"`
+	NICAdapterID string `json:"nic_adapter_id,omitempty"`
+	NICIPv4      string `json:"nic_ipv4,omitempty"`
+	NICIPv6      string `json:"nic_ipv6,omitempty"`
 }
 
 func (c DLLConfig) Validate() error {

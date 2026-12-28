@@ -1167,6 +1167,8 @@ static void publish_ipc() {
     std::string last_err;
     uint32_t reloads;
     bool cfg_err, res_fail;
+    bool nic_pinned = false, nic_failed = false;
+    uint32_t nic_if4 = 0, nic_if6 = 0;
     {
         CsGuard g(g_cfg_cs);
         c = g_cfg;
@@ -1174,6 +1176,12 @@ static void publish_ipc() {
         reloads = g_reload_count;
         cfg_err = g_config_error;
         res_fail = g_resolve_failed;
+        nic_pinned = g_nic_pinned;
+        nic_failed = g_nic_failed;
+        if (g_nic_pinned) {
+            nic_if4 = g_resolved_nic.if_index4;
+            nic_if6 = g_resolved_nic.if_index6;
+        }
     }
     bool v6 = false;
     {
@@ -1222,6 +1230,15 @@ static void publish_ipc() {
         s->direct_packets = snap.stats.direct;
         s->broadcast_fanout_packets = snap.stats.fanout;
         s->dropped_packets = snap.stats.dropped + g_unmanaged_drops.load();
+        /* NIC status (v3). */
+        s->nic_mode = nic_pinned ? ICV6_NIC_MODE_PINNED : ICV6_NIC_MODE_AUTO;
+        s->nic_status = nic_failed ? ICV6_NIC_STATUS_FAILED
+                                   : (nic_pinned ? ICV6_NIC_STATUS_OK : ICV6_NIC_STATUS_UNKNOWN);
+        s->nic_if_index4 = nic_if4;
+        s->nic_if_index6 = nic_if6;
+        s->nic_drops = (uint32_t)g_nic_drops.load();
+        s->nic_send_fail = (uint32_t)g_nic_send_fail.load();
+        s->nic_no_meta = (uint32_t)g_nic_no_meta.load();
         s->dll_version = ICV6_DLL_VERSION;
         s->host_rtt_ms = snap.host_rtt;
         s->game_port = snap.game_port;

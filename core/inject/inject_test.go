@@ -180,3 +180,65 @@ func TestInjectionRefusedWhenChecksumMismatch(t *testing.T) {
 		t.Fatalf("Status did not refuse mismatched binaries: %v", err)
 	}
 }
+
+// TestNICPolicyConfig：网卡策略默认 auto 且序列化兼容；pinned 校验地址与网卡。
+func TestNICPolicyConfig(t *testing.T) {
+	// 默认 auto：字段为空、可校验、序列化后不出现 pinned 键。
+	c := DefaultConfig()
+	if c.NICPolicy != "" || c.NICAdapterID != "" {
+		t.Fatalf("defaults must be auto/empty: %+v", c)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("default config must validate: %v", err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, ConfigFile)
+	if err := WriteConfig(path, c); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if strings.Contains(string(b), "nic_policy") {
+		t.Fatalf("auto config should omit nic_policy key: %s", b)
+	}
+
+	// pinned 合法：GUID + 有效地址。
+	pc := DefaultConfig()
+	pc.NICPolicy = "pinned"
+	pc.NICAdapterID = "{ABCD-1234}"
+	pc.NICIPv4 = "192.168.1.10"
+	pc.NICIPv6 = "fe80::1"
+	if err := pc.Validate(); err != nil {
+		t.Fatalf("valid pinned config rejected: %v", err)
+	}
+	if err := WriteConfig(path, pc); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.NICPolicy != "pinned" || got.NICAdapterID != "{ABCD-1234}" || got.NICIPv4 != "192.168.1.10" || got.NICIPv6 != "fe80::1" {
+		t.Fatalf("nic roundtrip mismatch: %+v", got)
+	}
+
+	// pinned 但缺网卡 -> 拒绝。
+	bad := DefaultConfig()
+	bad.NICPolicy = "pinned"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("pinned without adapter must fail")
+	}
+	// 非法地址族 -> 拒绝。
+	bad2 := DefaultConfig()
+	bad2.NICPolicy = "pinned"
+	bad2.NICAdapterID = "{X}"
+	bad2.NICIPv4 = "fe80::1"
+	if err := bad2.Validate(); err == nil {
+		t.Fatal("pinned with IPv6 in nic_ipv4 must fail")
+	}
+	// 未知模式 -> 拒绝。
+	bad3 := DefaultConfig()
+	bad3.NICPolicy = "weird"
+	if err := bad3.Validate(); err == nil {
+		t.Fatal("unknown nic_policy must fail")
+	}
+}

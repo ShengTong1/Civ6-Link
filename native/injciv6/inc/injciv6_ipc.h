@@ -30,7 +30,7 @@ extern "C" {
 #endif
 
 #define ICV6_IPC_MAGIC        0x36564349u /* bytes "ICV6" in memory */
-#define ICV6_IPC_ABI_VERSION  2u
+#define ICV6_IPC_ABI_VERSION  3u /* v3 adds NIC status; v2 layout is identical minus NIC fields */
 #define ICV6_MAX_PEERS        32
 #define ICV6_LOG_LINES        32
 #define ICV6_LOG_LINE_LEN     160
@@ -120,6 +120,14 @@ enum ICV6PeerState {
     ICV6_PEER_TIMEOUT    = 3
 };
 
+/* NIC policy status (v3). nic_mode: 0 auto, 1 pinned. nic_status: 0 unknown,
+ * 1 resolved/active, 2 failed (managed channels stopped). */
+#define ICV6_NIC_MODE_AUTO   0u
+#define ICV6_NIC_MODE_PINNED 1u
+#define ICV6_NIC_STATUS_UNKNOWN 0u
+#define ICV6_NIC_STATUS_OK      1u
+#define ICV6_NIC_STATUS_FAILED  2u
+
 #pragma pack(push, 8)
 
 typedef struct ICV6PeerInfo {          /* 128 bytes */
@@ -178,7 +186,15 @@ typedef struct ICV6State {             /* 10304 bytes */
     char     host_address[128];        /*  160 UTF-8, configured host address */
     char     log_path[520];            /*  288 UTF-8 */
     char     last_error_msg[256];      /*  808 UTF-8 */
-    uint8_t  reserved2[24];            /* 1064 */
+    /* NIC status block (v3), occupies the former reserved2[24] at offset 1064. */
+    uint8_t  nic_mode;                 /* 1064 ICV6_NIC_MODE_* */
+    uint8_t  nic_status;               /* 1065 ICV6_NIC_STATUS_* */
+    uint16_t nic_reserved0;            /* 1066 */
+    uint32_t nic_if_index4;            /* 1068 selected IPv4 ifIndex (0 = none) */
+    uint32_t nic_if_index6;            /* 1072 selected IPv6 ifIndex (0 = none) */
+    uint32_t nic_drops;                /* 1076 ingress/dest filtered datagrams */
+    uint32_t nic_send_fail;            /* 1080 pinned send failures */
+    uint32_t nic_no_meta;              /* 1084 datagrams dropped for missing pktinfo */
     ICV6PeerInfo peers[ICV6_MAX_PEERS];/* 1088 */
     char     log_lines[ICV6_LOG_LINES][ICV6_LOG_LINE_LEN]; /* 5184, UTF-8 ring */
 } ICV6State;
