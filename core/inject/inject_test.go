@@ -242,3 +242,121 @@ func TestNICPolicyConfig(t *testing.T) {
 		t.Fatal("unknown nic_policy must fail")
 	}
 }
+
+// TestCloudConfig：云中继配置构造、校验、序列化与旧配置兼容。
+func TestCloudConfig(t *testing.T) {
+	p := CloudParams{
+		Role: "host", Pipe: "civlink-abc123", Nonce: strings.Repeat("a", 32),
+		Generation: 5, BrokerPID: 4242, Patch: true,
+	}
+	c, err := CloudConfig(p)
+	if err != nil {
+		t.Fatalf("CloudConfig: %v", err)
+	}
+	if !c.IsCloud() || c.EnableP2P || c.Role != "host" || c.RelayPipe != p.Pipe ||
+		c.RelayLocalNonce != p.Nonce || c.RelayGeneration != 5 || c.RelayBrokerPID != 4242 {
+		t.Fatalf("cloud config mismatch: %+v", c)
+	}
+	if c.HostAddress != "" || c.BridgeDiscoveryBase != 0 {
+		t.Fatalf("cloud config must not carry host/bridge fields: %+v", c)
+	}
+	// Round-trip through JSON.
+	dir := t.TempDir()
+	path := filepath.Join(dir, ConfigFile)
+	if err := WriteConfig(path, c); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	for _, k := range []string{"transport", "relay_pipe", "relay_local_nonce", "relay_generation", "relay_broker_pid"} {
+		if !strings.Contains(string(b), k) {
+			t.Fatalf("missing cloud key %q in %s", k, b)
+		}
+	}
+	got, err := ReadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsCloud() || got.RelayPipe != p.Pipe || got.RelayGeneration != 5 {
+		t.Fatalf("cloud roundtrip mismatch: %+v", got)
+	}
+
+	// Legacy config (no transport) stays local and valid.
+	legacy := DefaultConfig()
+	if legacy.IsCloud() {
+		t.Fatal("default config must not be cloud")
+	}
+	if err := legacy.Validate(); err != nil {
+		t.Fatalf("legacy config must validate: %v", err)
+	}
+}
+
+func TestCloudConfigRejectsBad(t *testing.T) {
+	base := func() CloudParams {
+		return CloudParams{Role: "client", Pipe: "p", Nonce: strings.Repeat("0", 32), Generation: 1, BrokerPID: 1}
+	}
+	cases := map[string]func(*CloudParams){
+		"empty pipe":     func(p *CloudParams) { p.Pipe = "" },
+		"short nonce":    func(p *CloudParams) { p.Nonce = "abc" },
+		"upper nonce":    func(p *CloudParams) { p.Nonce = strings.Repeat("A", 32) },
+		"zero gen":       func(p *CloudParams) { p.Generation = 0 },
+		"zero pid":       func(p *CloudParams) { p.BrokerPID = 0 },
+		"bad role":       func(p *CloudParams) { p.Role = "server" },
+	}
+	for name, mut := range cases {
+		p := base()
+		mut(&p)
+		if _, err := CloudConfig(p); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// Cloud with P2P enabled must be rejected by Validate.
+	c := DefaultConfig()
+	c.Transport = "cloud"
+	c.EnableP2P = true
+	c.RelayPipe = "p"
+	c.RelayLocalNonce = strings.Repeat("0", 32)
+	c.RelayGeneration = 1
+	c.RelayBrokerPID = 1
+	if err := c.Validate(); err == nil {
+		t.Fatal("cloud with P2P must fail validation")
+	}
+	// Unknown transport rejected.
+	c2 := DefaultConfig()
+	c2.Transport = "weird"
+	if err := c2.Validate(); err == nil {
+		t.Fatal("unknown transport must fail")
+	}
+}
+
+// TestPrecheck：预检拒绝无效配置与未绑定哈希的组件。
+func TestPrecheck(t *testing.T) {
+	dir := t.TempDir()
+	dll := filepath.Join(dir, DLLName)
+	exe := filepath.Join(dir, ToolName)
+	os.WriteFile(dll, []byte("dll"), 0o600)
+	os.WriteFile(exe, []byte("exe"), 0o600)
+	tool := Tool{Injector: exe, DLL: dll}
+	oldDLL, oldTool := dllSHA, toolSHA
+	defer func() { dllSHA, toolSHA = oldDLL, oldTool }()
+
+	cfg, err := CloudConfig(CloudParams{Role: "client", Pipe: "p", Nonce: strings.Repeat("a", 32), Generation: 1, BrokerPID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unpinned development build must fail precheck.
+	if err := Precheck(tool, cfg); err == nil {
+		t.Fatal("unpinned build passed precheck")
+	}
+	SetPinnedHashes(sha256File(t, dll), sha256File(t, exe))
+	if err := Precheck(tool, cfg); err != nil {
+		t.Fatalf("valid cloud config rejected: %v", err)
+	}
+	// Invalid config fails even with matching hashes.
+	bad := cfg
+	bad.RelayLocalNonce = "xyz"
+	if err := Precheck(tool, bad); err == nil {
+		t.Fatal("invalid config passed precheck")
+	}
+}
+
+

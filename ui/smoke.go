@@ -41,6 +41,25 @@ func (a *app) smoke() error {
 	}
 	p.bridgeToggle.SetChecked(false)
 	a.updateBridgeControls()
+	// Cloud page defaults: host role, idle, create enabled, join disabled for
+	// host, invite read-only, plaintext warning present.
+	if a.cloud.roleCombo == nil || a.cloud.createBtn == nil || !a.cloud.createBtn.Enabled() ||
+		a.cloud.joinBtn.Enabled() || a.cloud.leaveBtn.Enabled() || a.cloud.injectBtn.Enabled() {
+		return fmt.Errorf("云中继控件默认状态错误")
+	}
+	if !strings.Contains(a.cloud.plaintextNote.Text(), "明文") {
+		return fmt.Errorf("云中继缺少明文声明")
+	}
+	if a.cloud.roleCombo.CurrentIndex() != 0 {
+		return fmt.Errorf("云中继默认身份应为房主")
+	}
+	a.cloud.roleCombo.SetCurrentIndex(1)
+	a.cloudRoleChanged()
+	if a.cloud.createBtn.Enabled() || !a.cloud.joinBtn.Enabled() {
+		return fmt.Errorf("云中继客机控件状态错误")
+	}
+	a.cloud.roleCombo.SetCurrentIndex(0)
+	a.cloudRoleChanged()
 	a.play.input.SetText("steam://joinlobby/289070/109775241012345678/76561198000000000")
 	if !a.play.join.Enabled() || a.play.copy.Enabled() {
 		return fmt.Errorf("未识别大厅链接")

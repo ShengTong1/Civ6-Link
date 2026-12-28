@@ -114,6 +114,63 @@ type Config struct {
 	NICAdapterID string `json:"nic_adapter_id,omitempty"`
 	NICIPv4      string `json:"nic_ipv4,omitempty"`
 	NICIPv6      string `json:"nic_ipv6,omitempty"`
+
+	// Cloud relay transport (M4). transport is "local" (default/absent) or
+	// "cloud". In cloud mode the DLL connects to the Go broker's ICRL named pipe
+	// instead of using LAN/WAN sockets. relay_pipe is the pipe name without the
+	// \\.\pipe\ prefix; relay_local_nonce is 32 hex chars; relay_generation is a
+	// decimal u64; relay_broker_pid is the Go host process PID.
+	Transport       string `json:"transport,omitempty"`
+	RelayPipe       string `json:"relay_pipe,omitempty"`
+	RelayLocalNonce string `json:"relay_local_nonce,omitempty"`
+	RelayGeneration uint64 `json:"relay_generation,omitempty"`
+	RelayBrokerPID  uint32 `json:"relay_broker_pid,omitempty"`
+}
+
+// CloudParams carries the per-session ICRL values written into a cloud config.
+type CloudParams struct {
+	Role       string // "host" or "client"
+	Pipe       string // pipe name without \\.\pipe\ prefix
+	Nonce      string // 32 lowercase hex chars
+	Generation uint64
+	BrokerPID  uint32
+	Patch      bool // enable engine patch
+}
+
+// CloudConfig builds an inject.Config for the cloud relay transport. It starts
+// from the defaults, forces transport=cloud, disables P2P and LAN discovery, and
+// fills the ICRL session fields. NIC policy is applied separately by the caller.
+func CloudConfig(p CloudParams) (Config, error) {
+	c := DefaultConfig()
+	c.Role = p.Role
+	c.Transport = "cloud"
+	c.EnableP2P = false
+	c.EnableEnginePatch = p.Patch
+	c.RelayPipe = p.Pipe
+	c.RelayLocalNonce = p.Nonce
+	c.RelayGeneration = p.Generation
+	c.RelayBrokerPID = p.BrokerPID
+	// Cloud mode does not use host address or Bridge discovery ports.
+	c.HostAddress = ""
+	c.BridgeDiscoveryBase = 0
+	if err := c.Validate(); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+// IsCloud reports whether the config selects the cloud transport.
+func (c Config) IsCloud() bool { return c.Transport == "cloud" }
+
+// Precheck validates everything the injector can check before touching the
+// game: the config is valid, the helper binaries match their pinned SHA-256
+// values, and (for cloud) the transport fields are present. It does not check
+// admin rights or game presence, which the UI reports separately.
+func Precheck(tool Tool, cfg Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	return tool.VerifyChecksums()
 }
 
 // DefaultConfig returns the defaults used by injciv6 v0.4.1.
@@ -164,7 +221,48 @@ func (c Config) Validate() error {
 	if err := c.validateNIC(); err != nil {
 		return err
 	}
+	if err := c.validateCloud(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validateCloud checks the cloud transport fields. Empty transport means local
+// (legacy direct/Bridge behaviour) and imposes no constraint.
+func (c Config) validateCloud() error {
+	switch c.Transport {
+	case "", "local":
+		return nil
+	case "cloud":
+		if strings.TrimSpace(c.RelayPipe) == "" {
+			return errors.New("云中继模式缺少管道名")
+		}
+		if len(c.RelayLocalNonce) != 32 || !isLowerHex(c.RelayLocalNonce) {
+			return errors.New("云中继模式的 nonce 须为 32 位小写十六进制")
+		}
+		if c.RelayGeneration == 0 {
+			return errors.New("云中继模式缺少会话世代")
+		}
+		if c.RelayBrokerPID == 0 {
+			return errors.New("云中继模式缺少宿主进程 PID")
+		}
+		// In cloud mode the DLL must not use LAN/WAN discovery or P2P.
+		if c.EnableP2P {
+			return errors.New("云中继模式必须关闭 P2P")
+		}
+		return nil
+	default:
+		return errors.New("传输方式只能是 local 或 cloud")
+	}
+}
+
+func isLowerHex(s string) bool {
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // validateNIC checks the NIC policy fields. Empty mode means auto.

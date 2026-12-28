@@ -14,6 +14,7 @@ const (
 	tabLAN
 	tabJoin
 	tabHost
+	tabCloud
 	tabPlayers
 	tabReport
 	tabSelf
@@ -52,12 +53,12 @@ func (a *app) playPage() TabPage {
 			ComboBox{AssignTo: &p.injectRole, Model: []string{"客机", "房主"}, MinSize: Size{Width: 96}, OnCurrentIndexChanged: a.changeBridgeRole},
 			Label{Text: "房主地址"},
 			LineEdit{AssignTo: &p.injectHost, StretchFactor: 1, MaxLength: 255, CueBanner: "房主的 IP 或域名（房主可留空）"}),
-		bar(CheckBox{AssignTo: &p.bridgeToggle, Text: "使用 Bridge 中继及辅助打洞", OnClicked: a.toggleBridge},
+		bar(CheckBox{AssignTo: &p.bridgeToggle, Text: "旧版 Bridge（CLB2）中继及辅助打洞", OnClicked: a.toggleBridge},
 			PushButton{AssignTo: &p.bridgeSettings, Text: "中继设置", OnClicked: a.showBridgeSettings}),
 		bar(LineEdit{AssignTo: &p.bridgeInvite, StretchFactor: 1, MaxLength: maxBridgeInvite, PasswordMode: true, CueBanner: "客机粘贴 CLB2 邀请"},
 			PushButton{AssignTo: &p.bridgeGenerate, Text: "生成邀请", OnClicked: a.generateBridgeInvite},
 			PushButton{AssignTo: &p.bridgeCopy, Text: "复制邀请", OnClicked: a.copyBridgeInvite}),
-		note("关闭 Bridge 时使用普通直连。启用 Bridge 时，房主配置中继并生成邀请，客机粘贴邀请。"),
+		note("关闭旧版 Bridge 时使用普通直连。跨网或没有公网 IPv6 时推荐使用「云中继」页。启用旧版 Bridge 时，房主配置中继并生成邀请，客机粘贴邀请。"),
 		Label{AssignTo: &p.bridgeNote, TextColor: dim, Text: "Bridge：未启动"},
 		bar(CheckBox{AssignTo: &p.injectPatch, Text: "引擎内存补丁", Checked: true}, HSpacer{},
 			PushButton{AssignTo: &p.injectBtn, Text: "注入游戏", Enabled: false, MinSize: Size{Height: 31}, OnClicked: a.doInject},

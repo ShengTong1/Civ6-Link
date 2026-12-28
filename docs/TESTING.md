@@ -82,3 +82,14 @@ $env:GOOS='windows'
 
 - 未启动文明 VI 进行真实注入、Hook 生效、游戏内公网发现与联机。
 - 未在真实 CivilizationVI.exe / CivilizationVI_DX12.exe 上验证三段 AOB 特征码命中与引擎补丁生效状态（3/3）。
+
+## 云中继（M4）测试
+
+- `core/relay/local_test.go`：ICRL 帧编解码（合法 Hello/Ready/Data/Disconnected/PeerGone/Error；坏 magic/版本/kind/channel/保留位/长度拒绝）、会话参数生成。
+- `core/relay/local_windows_test.go`：真实命名管道服务端 + 假 DLL 客户端，验证 Hello/Ready/Data 往返、错误 PID/nonce/世代、队列溢出、坏帧、Close 解除阻塞。
+- `core/relay/local_bridge_windows_test.go`：本机端到端（本地测试 relay 服务端 + 真实 `relay.Client` + ICRL 管道 + 假 DLL 客户端），验证房主↔客机 ICV6 数据报与发现通道往返、PeerGone 转发；不连公网。
+- `core/inject/inject_test.go`：云配置构造/校验/序列化、旧配置兼容、`Precheck`。
+- `ui/cloud_test.go`、`ui/cloud_windows_test.go`：云设置校验与持久化、凭据默认不保存、凭据/邀请遮蔽、错误码映射、状态文案、`cloudConfig` 由真实管道构造。
+- 桌面 `--smoke` 覆盖云中继页默认状态（房主/客机切换、按钮启用、明文声明）。
+
+未验证：真实游戏经云中继联机、公网中继握手与转发（本阶段仅本机回环/本地测试 relay）。
