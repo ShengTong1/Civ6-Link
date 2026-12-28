@@ -54,10 +54,16 @@ type SimHost struct {
 
 // NewSimHost binds a loopback game socket and discCount loopback discovery sockets.
 func NewSimHost(discCount int, enableP2P bool, autoDiscovery bool, roomTag string) (*SimHost, error) {
+	return NewSimHostAt(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, discCount, enableP2P, autoDiscovery, roomTag)
+}
+
+// NewSimHostAt selects the game listener for explicit direct-path simulations.
+// Discovery sockets always bind to loopback.
+func NewSimHostAt(gameBind *net.UDPAddr, discCount int, enableP2P bool, autoDiscovery bool, roomTag string) (*SimHost, error) {
 	if discCount < 1 {
 		discCount = 1
 	}
-	gc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	gc, err := net.ListenUDP("udp4", gameBind)
 	if err != nil {
 		return nil, err
 	}

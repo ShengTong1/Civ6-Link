@@ -52,11 +52,17 @@ type SimClient struct {
 }
 
 func NewSimClient(hostDataAddr string, discoveryBase, bridgeDiscoveryBase uint16, enableP2P bool) (*SimClient, error) {
+	return NewSimClientAt(hostDataAddr, discoveryBase, bridgeDiscoveryBase, enableP2P, net.IPv4(127, 0, 0, 1))
+}
+
+// NewSimClientAt selects the game socket's local IPv4 address for direct-path
+// simulations. Discovery remains local.
+func NewSimClientAt(hostDataAddr string, discoveryBase, bridgeDiscoveryBase uint16, enableP2P bool, gameBindIP net.IP) (*SimClient, error) {
 	hep, err := net.ResolveUDPAddr("udp4", hostDataAddr)
 	if err != nil {
 		return nil, err
 	}
-	gc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	gc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: gameBindIP})
 	if err != nil {
 		return nil, err
 	}
