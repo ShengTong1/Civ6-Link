@@ -410,7 +410,7 @@ func ptrFromAddr(addr uintptr) unsafe.Pointer {
 }
 
 // ErrNoState 表示 DLL 状态共享内存不存在。
-var ErrNoState = errors.New("未找到 DLL 状态（未注入或 DLL 版本过旧）")
+var ErrNoState = errors.New("未找到 DLL 状态共享内存")
 
 // StateReader 共享内存读取器（线程安全）
 type StateReader struct {

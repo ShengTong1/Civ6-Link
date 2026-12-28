@@ -45,7 +45,7 @@ func (a *app) playPage() TabPage {
 		heading("文明 VI 注入联机"),
 		note("以管理员身份运行 CivLink，先启动游戏并停留在主菜单，再注入网络组件。房主和客机都需注入，然后在游戏中打开「多人模式 → 局域网」。"),
 		bar(Label{Text: "身份"},
-			ComboBox{AssignTo: &p.injectRole, Model: []string{"客机", "房主"}, MinSize: Size{Width: 96}, OnCurrentIndexChanged: a.updateDirectControls},
+			ComboBox{AssignTo: &p.injectRole, Model: []string{"客机", "房主"}, CurrentIndex: 0, MinSize: Size{Width: 96}, OnCurrentIndexChanged: a.updateDirectControls},
 			Label{Text: "房主地址"},
 			LineEdit{AssignTo: &p.injectHost, StretchFactor: 1, MaxLength: 255, CueBanner: "房主的 IP 或域名（房主可留空）"}),
 		note("跨网联机可使用「云中继」页。"),

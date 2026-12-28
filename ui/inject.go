@@ -55,7 +55,6 @@ func patchStatusText(s *ipc.Snapshot) (string, string) {
 	return prefix + text, peers
 }
 
-// refreshInject checks the game process, the helper files and the DLL state.
 func (a *app) updateDirectControls() {
 	if !a.ready {
 		return
@@ -68,6 +67,7 @@ func (a *app) updateDirectControls() {
 	p.injectHost.SetEnabled(idle && p.injectRole.CurrentIndex() == 0)
 }
 
+// refreshInject checks the game process, the helper files and the DLL state.
 func (a *app) refreshInject() {
 	if !a.ready {
 		return

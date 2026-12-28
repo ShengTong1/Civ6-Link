@@ -115,5 +115,5 @@ int main() {
     test_discovery(0);
     test_discovery(46301);
     test_discovery(46320);
-    puts("Bridge discovery regression checks passed (direct, default Bridge, custom Bridge)");
+    puts("Discovery port regression checks passed (direct, default override, custom override)");
 }

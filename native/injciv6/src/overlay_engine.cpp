@@ -1458,7 +1458,7 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
                 send(chan, t, req, kDiscoverReqLen);
             }
         }
-        return SR_HANDLED; /* the Bridge carries overlay frames only */
+        return SR_HANDLED; /* the discovery override carries overlay frames only */
     }
 
     if (!cfg_.host_eps.empty()) {

@@ -399,8 +399,8 @@ func (a *app) cloudCreate() {
 		a.updateCloudControls()
 		return
 	}
-	c.mu.Lock()
 	sel := a.currentNICSelection()
+	c.mu.Lock()
 	c.state = cloudCreating
 	c.role = cloudRoleHost
 	c.lastErr = ""
@@ -526,8 +526,8 @@ func (a *app) cloudJoin() {
 		a.updateCloudControls()
 		return
 	}
-	c.mu.Lock()
 	sel := a.currentNICSelection()
+	c.mu.Lock()
 	c.state = cloudJoining
 	c.role = cloudRoleGuest
 	c.lastErr = ""

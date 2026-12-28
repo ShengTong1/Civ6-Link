@@ -18,12 +18,15 @@ func (a *app) smoke() error {
 			return e
 		}
 	}
+	if err := a.tabs.SetCurrentIndex(tabPlay); err != nil {
+		return err
+	}
 	p := &a.play
 	if !ipc.IsAdmin() && (!strings.Contains(p.injectNote.Text(), adminHint) || p.injectBtn.Enabled() || p.injectRemove.Enabled()) {
 		return fmt.Errorf("非管理员注入提示或按钮状态错误")
 	}
 	if !p.injectNIC.Enabled() || !p.injectHost.Enabled() {
-		return fmt.Errorf("直连控件默认状态错误")
+		return fmt.Errorf("直连控件默认状态错误（角色 %d，网卡按钮 %t，地址框 %t）", p.injectRole.CurrentIndex(), p.injectNIC.Enabled(), p.injectHost.Enabled())
 	}
 	p.injectRole.SetCurrentIndex(1)
 	a.updateDirectControls()

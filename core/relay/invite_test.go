@@ -26,7 +26,7 @@ func TestInvite(t *testing.T) {
 		strings.Replace(string(raw), `"v":3`, `"V":3`, 1),
 		strings.Replace(string(raw), `"v":3`, `"v":3,"admin":"secret"`, 1),
 		strings.Replace(string(raw), `"v":3`, `"v":null`, 1),
-		strings.Replace(string(raw), `"v":3`, `"v":3,"stun":"private"`, 1),
+		strings.Replace(string(raw), `"v":3`, `"v":3,"unexpected":"private"`, 1),
 		strings.Replace(string(raw), `"v":3`, `"v":3,"relay_profile":null`, 1),
 		string(raw) + "[]",
 	} {

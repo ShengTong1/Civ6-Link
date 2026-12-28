@@ -190,7 +190,6 @@ func DefaultConfig() Config {
 	}
 }
 
-// Validate checks the fields that injciv6's parser would reject.
 // validateDiscoveryPorts checks the four optional client discovery destinations.
 func validateDiscoveryPorts(dataPort, base uint16) error {
 	last := int(base) + icv6frame.DiscoveryChannels - 1
@@ -214,6 +213,7 @@ func validateDiscoveryPorts(dataPort, base uint16) error {
 	return nil
 }
 
+// Validate checks the fields that injciv6's parser would reject.
 func (c Config) Validate() error {
 	switch c.Role {
 	case "host", "client":
@@ -251,8 +251,7 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// validateCloud checks the cloud transport fields. Empty transport means local
-// for direct mode and imposes no constraint.
+// validateCloud checks the cloud transport fields. An empty transport selects direct mode.
 func (c Config) validateCloud() error {
 	switch c.Transport {
 	case "", "local":
