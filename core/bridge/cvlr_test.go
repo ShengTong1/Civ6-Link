@@ -92,10 +92,10 @@ func TestRelayServerUnicastBroadcastAndToken(t *testing.T) {
 		t.Cleanup(func() { _ = c.Close() })
 		return c
 	}
-	sendReg := func(c *net.UDPConn, id uint32, token uint64) {
+	sendReg := func(c *net.UDPConn, room, id uint32, token uint64) {
 		var tok [8]byte
 		binary.BigEndian.PutUint64(tok[:], token)
-		b, _ := EncodeCVLR(CVLRKindRegister, 5, id, 0, 1, tok[:])
+		b, _ := EncodeCVLR(CVLRKindRegister, room, id, 0, 1, tok[:])
 		_, _ = c.WriteToUDP(b, srv.LocalAddr())
 	}
 	readPkt := func(c *net.UDPConn, timeout time.Duration) (CVLRPacket, bool) {
@@ -110,17 +110,19 @@ func TestRelayServerUnicastBroadcastAndToken(t *testing.T) {
 	}
 
 	cA, cB, cC, cBad := newClient(), newClient(), newClient(), newClient()
-	sendReg(cA, 11, 424242)
-	sendReg(cB, 22, 424242)
-	sendReg(cC, 33, 424242)
-	for _, c := range []*net.UDPConn{cA, cB, cC} {
+	cOtherRoom := newClient()
+	sendReg(cA, 5, 11, 424242)
+	sendReg(cB, 5, 22, 424242)
+	sendReg(cC, 5, 33, 424242)
+	sendReg(cOtherRoom, 6, 22, 424242) // Same token and peer ID as B.
+	for _, c := range []*net.UDPConn{cA, cB, cC, cOtherRoom} {
 		p, ok := readPkt(c, time.Second)
 		if !ok || p.Kind != CVLRKindRegisterOK {
 			t.Fatalf("expected REGISTER_OK, got %+v ok=%v", p, ok)
 		}
 	}
 	// Wrong token rejected and unregistered DATA refused with error code 3.
-	sendReg(cBad, 44, 999999)
+	sendReg(cBad, 5, 44, 999999)
 	if p, ok := readPkt(cBad, time.Second); !ok || p.Kind != CVLRKindError || p.Payload[0] != CVLRErrBadToken {
 		t.Fatalf("expected bad token ERROR, got %+v ok=%v", p, ok)
 	}
@@ -158,6 +160,9 @@ func TestRelayServerUnicastBroadcastAndToken(t *testing.T) {
 	}
 	if _, ok := readPkt(cA, 60*time.Millisecond); ok {
 		t.Fatal("broadcast echoed back to sender")
+	}
+	if _, ok := readPkt(cOtherRoom, 60*time.Millisecond); ok {
+		t.Fatal("a room received traffic belonging to a different room")
 	}
 	for _, c := range []*net.UDPConn{cB, cC} {
 		if _, ok := readPkt(c, 60*time.Millisecond); ok {

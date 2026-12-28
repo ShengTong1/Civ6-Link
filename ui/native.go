@@ -34,6 +34,7 @@ type playPanel struct {
 	injectNote     *walk.Label
 	injecting      bool
 	bridgeToggle   *walk.CheckBox
+	bridgeSettings *walk.PushButton
 	bridgeInvite   *walk.LineEdit
 	bridgeGenerate *walk.PushButton
 	bridgeCopy     *walk.PushButton
@@ -124,8 +125,9 @@ func (a *app) playPage() TabPage {
 			ComboBox{AssignTo: &p.injectRole, Model: []string{"客机", "房主"}, MinSize: Size{Width: 96}, OnCurrentIndexChanged: a.changeBridgeRole},
 			Label{Text: "房主地址"},
 			LineEdit{AssignTo: &p.injectHost, StretchFactor: 1, MaxLength: 255, CueBanner: "房主的 IP 或域名（房主可留空）"}),
-		CheckBox{AssignTo: &p.bridgeToggle, Text: "经云端 Bridge 中继/辅助打洞（实验性）", OnClicked: a.toggleBridge},
-		bar(LineEdit{AssignTo: &p.bridgeInvite, StretchFactor: 1, MaxLength: 64, PasswordMode: true, CueBanner: "客机粘贴 Bridge 邀请"},
+		bar(CheckBox{AssignTo: &p.bridgeToggle, Text: "经云端 Bridge 中继/辅助打洞（实验性）", OnClicked: a.toggleBridge},
+			PushButton{AssignTo: &p.bridgeSettings, Text: "中继设置", OnClicked: a.showBridgeSettings}),
+		bar(LineEdit{AssignTo: &p.bridgeInvite, StretchFactor: 1, MaxLength: maxBridgeInvite, PasswordMode: true, CueBanner: "客机粘贴 Bridge 邀请"},
 			PushButton{AssignTo: &p.bridgeGenerate, Text: "生成邀请", OnClicked: a.generateBridgeInvite},
 			PushButton{AssignTo: &p.bridgeCopy, Text: "复制邀请", OnClicked: a.copyBridgeInvite}),
 		Label{AssignTo: &p.bridgeNote, TextColor: dim, Text: "Bridge：未启动"},

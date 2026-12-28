@@ -83,18 +83,38 @@ func TestBridgePreferenceAndDirectConfig(t *testing.T) {
 }
 
 func TestBridgeInvite(t *testing.T) {
-	invite, err := newBridgeInvite()
+	settings := bridgeSettings{
+		RelayAddr: "relay.example.test:34812", RelayToken: ^uint64(0),
+		STUNServers: []string{"[2001:db8::2]:3478", "stun.example.test:5349"},
+	}
+	invite, err := newBridgeInvite(settings)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if invite.Room == 0 || !reflect.DeepEqual(invite.bridgeSettings, settings) {
+		t.Fatal("invite replaced the server settings or omitted the room")
+	}
 	code := invite.code()
-	if got, err := parseBridgeInvite("\r\n " + code + "\t "); err != nil || got != invite {
+	if got, err := parseBridgeInvite("\r\n " + code + "\t "); err != nil || !reflect.DeepEqual(got, invite) {
 		t.Fatal("generated invitation did not round trip")
 	}
+	if _, err := parseBridgeInvite("CLB1-AAAAAQAAAAAAAAAC"); err == nil || !strings.Contains(err.Error(), "重新生成 CLB2") {
+		t.Fatal("legacy invitation did not report migration instructions")
+	}
+	if _, err := newBridgeInvite(defaultBridgeSettings()); err == nil || !strings.Contains(err.Error(), "CIVLINK_RELAY_TOKEN") {
+		t.Fatal("default settings permitted generation without a server token")
+	}
+	invalidAddr := invite
+	invalidAddr.RelayAddr = "https://relay.example.test:34812"
+	invalidSTUN := invite
+	invalidSTUN.STUNServers = []string{"stun.example.test:0"}
+	noToken := invite
+	noToken.RelayToken = 0
 	for _, code := range []string{
-		"", "CLB2-" + strings.TrimPrefix(code, bridgeInvitePrefix), code[:len(code)-1], code + "=",
+		"", "CLB3-" + strings.TrimPrefix(code, bridgeInvitePrefix), code[:len(code)-1], code + "=",
 		code[:8] + "\n" + code[9:], code[:8] + "!" + code[9:],
-		(bridgeInvite{token: 1}).code(), (bridgeInvite{room: 1}).code(),
+		(bridgeInvite{bridgeSettings: settings}).code(), noToken.code(), invalidAddr.code(), invalidSTUN.code(),
+		bridgeInvitePrefix + strings.Repeat("a", maxBridgeInvite),
 	} {
 		if _, err := parseBridgeInvite(code); err == nil {
 			t.Fatal("accepted malformed invitation")
@@ -103,12 +123,15 @@ func TestBridgeInvite(t *testing.T) {
 }
 
 func TestBridgeDLLPresets(t *testing.T) {
-	invite := bridgeInvite{room: 42, token: 78}
+	invite := bridgeInvite{Room: 42, bridgeSettings: bridgeSettings{
+		RelayAddr: "relay.example.test:35000", RelayToken: 78, STUNServers: []string{"192.0.2.17:3478"},
+	}}
 	for _, role := range []string{bridge.RoleClient, bridge.RoleHost} {
 		t.Run(role, func(t *testing.T) {
 			cfg, dll := bridgeConfigs(role, invite, false)
-			if cfg.Role != role || cfg.Room != invite.room || cfg.RelayToken != invite.token ||
-				cfg.RelayAddr != bridge.CloudRelayPresetAddr || !cfg.RequireRelay || !cfg.HolePunch ||
+			if cfg.Role != role || cfg.Room != invite.Room || cfg.RelayToken != invite.RelayToken ||
+				cfg.RelayAddr != invite.RelayAddr || !reflect.DeepEqual(cfg.STUNServers, invite.STUNServers) ||
+				cfg.WANBind != ":0" || !cfg.RequireRelay || !cfg.HolePunch ||
 				cfg.DataBind != "127.0.0.1" || cfg.DataPort != 46300 || cfg.DiscPortBase != 46301 {
 				t.Fatalf("unexpected %s Bridge configuration", role)
 			}
@@ -152,7 +175,7 @@ func TestBridgeConfigRollback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, dll := bridgeConfigs(bridge.RoleClient, bridgeInvite{room: 1, token: 2}, true)
+		_, dll := bridgeConfigs(bridge.RoleClient, bridgeInvite{}, true)
 		if err := inject.WriteConfig(path, dll); err != nil {
 			t.Fatal(err)
 		}
