@@ -1,4 +1,5 @@
 #include "overlay_engine.h"
+#include "icv6_config.h"
 #include "icv6_log.h"
 
 #include <algorithm>
@@ -1203,6 +1204,17 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
     put64(req + 8, nonce_);
     memcpy(req + 16, data, 4);
 
+    if (cfg_.bridge_discovery_base != 0) {
+        if (idx < kBridgeDiscoveryPortCount) {
+            for (const Endpoint &h : cfg_.host_eps) {
+                Endpoint t = h;
+                t.port = cfg_.bridge_discovery_base + idx;
+                send(chan, t, req, kDiscoverReqLen);
+            }
+        }
+        return SR_HANDLED; /* the Bridge carries overlay frames only */
+    }
+
     if (!cfg_.host_eps.empty()) {
         if (idx < 4) {
             for (const Endpoint &h : cfg_.host_eps) {
@@ -1238,6 +1250,12 @@ void OverlayEngine::client_lobby_receive(int chan, const Endpoint &from, const u
         uint16_t gport = get16(p + 12);
         Endpoint game_ep = from;
         game_ep.port = gport ? gport : cfg_.host_port;
+        uint16_t lobby_port = from.port;
+        int bridge_idx = (int)from.port - cfg_.bridge_discovery_base;
+        if (cfg_.bridge_discovery_base != 0 && bridge_idx >= 0 && bridge_idx < kBridgeDiscoveryPortCount) {
+            game_ep.port = cfg_.host_port; /* advertised game port belongs to the remote DLL */
+            lobby_port = cfg_.disc_base + bridge_idx;
+        }
         HostCandidate *c = nullptr;
         for (auto &x : cands_)
             if (x.lobby_ep.same_addr(from)) { c = &x; break; }
@@ -1253,7 +1271,7 @@ void OverlayEngine::client_lobby_receive(int chan, const Endpoint &from, const u
         c->lobby_ep = from;
         c->game_ep = game_ep;
         c->last_seen = now;
-        deliver(chan, c->present, from.port, p + kDiscoverRespHdr, len - kDiscoverRespHdr);
+        deliver(chan, c->present, lobby_port, p + kDiscoverRespHdr, len - kDiscoverRespHdr);
         return;
     }
     if (from.family != 1) {

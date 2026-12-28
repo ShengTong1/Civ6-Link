@@ -38,6 +38,7 @@ struct EngineConfig {
     uint16_t host_port = 62056;
     uint16_t game_port = 62056;
     uint16_t disc_base = 62900;
+    uint16_t bridge_discovery_base = 0;
     std::vector<Endpoint> host_eps;  /* resolved host session endpoints (port set) */
     std::vector<uint32_t> bcast_v4;  /* directed broadcast addresses, BE u32 */
     bool drop_direct = false;

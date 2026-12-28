@@ -918,6 +918,7 @@ static EngineConfig make_engine_config(const Config &c, const std::vector<Endpoi
     e.host_port = c.host_port;
     e.game_port = c.game_port;
     e.disc_base = c.discovery_port_base;
+    e.bridge_discovery_base = c.bridge_discovery_base;
     e.host_eps = hosts;
     e.bcast_v4 = bcast;
     e.drop_direct = c.debug_drop_direct;

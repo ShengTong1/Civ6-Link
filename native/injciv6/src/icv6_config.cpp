@@ -187,6 +187,7 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
     }
     r.i++;
     Config c = out;
+    c.bridge_discovery_base = 0; /* omission also disables Bridge discovery on reload */
     bool first = true;
     for (;;) {
         r.ws();
@@ -238,6 +239,11 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
         else if (key == "discovery_port_base") {
             want_port(c.discovery_port_base);
             if (c.discovery_port_base > 65535 - 99) err = "discovery_port_base too large";
+        } else if (key == "bridge_discovery_base") {
+            if (k == JsonReader::K_NUM && nv == 0) c.bridge_discovery_base = 0;
+            else want_port(c.bridge_discovery_base);
+            if (c.bridge_discovery_base > 65535 - (kBridgeDiscoveryPortCount - 1))
+                err = "bridge_discovery_base too large";
         } else if (key == "enable_p2p") want_bool(c.enable_p2p);
         else if (key == "enable_engine_patch") want_bool(c.enable_engine_patch);
         else if (key == "vlan_broadcast_fanout") want_bool(c.vlan_broadcast_fanout);
