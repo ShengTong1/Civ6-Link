@@ -2,7 +2,7 @@ package relay
 
 import (
 	"bytes"
-	"civlink/core/bridge"
+	"civlink/core/icv6frame"
 	"context"
 	"errors"
 	"testing"
@@ -12,12 +12,12 @@ import (
 func listenTest(t *testing.T, cfg ServerConfig) (*Server, string) {
 	t.Helper()
 	s := newTestServer(t, cfg)
-	v1, err := bridge.StartRelayWithProtocol("127.0.0.1:0", 7, s)
+	listener, err := s.Listen("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(v1.Close)
-	return s, v1.LocalAddr().String()
+	t.Cleanup(listener.Close)
+	return s, listener.LocalAddr().String()
 }
 
 func dialTest(t *testing.T, endpoint string, admin Credential) *Client {
@@ -98,7 +98,7 @@ func TestCloudRoundTripBoundary(t *testing.T) {
 			t.Fatalf("downlink %d bytes: %v", size, err)
 		}
 	}
-	if err := a.SendICV6(room.PeerID, 0, make([]byte, 4117)); !errors.Is(err, bridge.ErrPayloadTooLarge) {
+	if err := a.SendICV6(room.PeerID, 0, make([]byte, 4117)); !errors.Is(err, icv6frame.ErrPayloadTooLarge) {
 		t.Fatalf("oversize ICV6 accepted: %v", err)
 	}
 	if err := a.SendICV6(bob.PeerID, 0, []byte{1}); !errors.Is(err, CodeInvalid) {
@@ -192,18 +192,18 @@ func TestCloudFragmentOrderingAndGeneration(t *testing.T) {
 		}
 	}
 	data := bytes.Repeat([]byte{9}, 1200)
-	frames, _ := bridge.FragmentInner(bridge.InnerKindData, 0, state.Generation, 1, data, FragmentPayload)
+	frames, _ := icv6frame.FragmentInner(icv6frame.InnerKindData, 0, state.Generation, 1, data, FragmentPayload)
 	send(frames[1], frames[1], frames[0], frames[0], frames[1])
 	if msg, err := host.RecvICV6(ctx); err != nil || !bytes.Equal(data, msg.Payload) {
 		t.Fatalf("fragment shuffle: %v", err)
 	}
-	gap, _ := bridge.FragmentInner(bridge.InnerKindData, 0, state.Generation, 2, data, FragmentPayload)
+	gap, _ := icv6frame.FragmentInner(icv6frame.InnerKindData, 0, state.Generation, 2, data, FragmentPayload)
 	send(gap[0])
 	next, err := guest.Resume(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	newFrames, _ := bridge.FragmentInner(bridge.InnerKindData, 0, next.Generation, 2, data, FragmentPayload)
+	newFrames, _ := icv6frame.FragmentInner(icv6frame.InnerKindData, 0, next.Generation, 2, data, FragmentPayload)
 	send(gap[1], newFrames[1], newFrames[0])
 	if msg, err := host.RecvICV6(ctx); err != nil || !bytes.Equal(data, msg.Payload) {
 		t.Fatalf("new generation assembly: %v", err)

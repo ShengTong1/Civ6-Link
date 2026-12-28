@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	"civlink/core/bridge"
+	"civlink/core/icv6frame"
 	cloudrelay "civlink/core/relay"
 )
 
@@ -65,19 +65,17 @@ var testAdminCredential = cloudrelay.Credential{
 }
 
 // startLocalRelay starts a CVLR v2 relay on 127.0.0.1:0 and returns its
-// endpoint. The caller must Close the returned server.
-func startLocalRelay() (*cloudrelay.Server, string, error) {
+// endpoint. The caller must close the listener.
+func startLocalRelay() (*cloudrelay.Listener, string, error) {
 	srv, err := cloudrelay.NewServer(cloudrelay.ServerConfig{Admin: testAdminCredential})
 	if err != nil {
 		return nil, "", err
 	}
-	// The v1 relay token is required by StartRelayWithProtocol but is unused by
-	// the CVL2 protocol path; any nonzero value works for loopback.
-	rs, err := bridge.StartRelayWithProtocol("127.0.0.1:0", 1, srv)
+	listener, err := srv.Listen("127.0.0.1:0")
 	if err != nil {
 		return nil, "", err
 	}
-	return srv, rs.LocalAddr().String(), nil
+	return listener, listener.LocalAddr().String(), nil
 }
 
 func newLocalClient(ctx context.Context, endpoint string, admin cloudrelay.Credential) (*cloudrelay.Client, error) {
@@ -117,12 +115,12 @@ func runLocal(ctx context.Context, opt localOptions) int {
 	t := &tester{out: opt.Stdout, verbose: opt.Verbose}
 	fmt.Fprintf(opt.Stdout, "cloudlab local: loopback CVLR v2 simulation, guests=%d rounds=%d\n", opt.Guests, opt.Rounds)
 
-	srv, endpoint, err := startLocalRelay()
+	listener, endpoint, err := startLocalRelay()
 	if err != nil {
 		fmt.Fprintf(opt.Stderr, "cloudlab: start local relay: %v\n", err)
 		return 1
 	}
-	_ = srv
+	defer listener.Close()
 	fmt.Fprintf(opt.Stdout, "local relay: %s (test admin credential, not production)\n", endpoint)
 
 	// Use a child context so a stuck client cannot hang the whole run.
@@ -130,7 +128,6 @@ func runLocal(ctx context.Context, opt localOptions) int {
 	defer cancel()
 
 	ok := runLocalScenarios(runCtx, endpoint, opt, t)
-	_ = srv
 
 	fmt.Fprintf(opt.Stdout, "\ncloudlab local: asserts=%d fails=%d\n", t.pass, t.fail)
 	if !ok || t.fail != 0 {
@@ -332,7 +329,7 @@ func runLocalScenarios(ctx context.Context, endpoint string, opt localOptions, t
 	}
 
 	// --- Oversize (4117) must be rejected at the client ---
-	if err := guests[0].client.SendICV6(room.PeerID, 0, make([]byte, bridge.MaxICV6Datagram+1)); !errors.Is(err, bridge.ErrPayloadTooLarge) {
+	if err := guests[0].client.SendICV6(room.PeerID, 0, make([]byte, icv6frame.MaxICV6Datagram+1)); !errors.Is(err, icv6frame.ErrPayloadTooLarge) {
 		t.bad("oversize.4117", "4117-byte ICV6 not rejected: %v", err)
 		dataOK = false
 	} else {

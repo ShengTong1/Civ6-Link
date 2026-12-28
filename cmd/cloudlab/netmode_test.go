@@ -9,7 +9,6 @@ import (
 	"sync"
 	"testing"
 
-	"civlink/core/bridge"
 	cloudrelay "civlink/core/relay"
 )
 
@@ -30,22 +29,6 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
-}
-
-// startLoopbackRelay starts a CVLR v2 relay on 127.0.0.1:0 (test admin
-// credential) and returns a closer for the underlying UDP listener plus its
-// endpoint. Unlike startLocalRelay it exposes the bridge.RelayServer so tests
-// can release the socket.
-func startLoopbackRelay() (*bridge.RelayServer, string, error) {
-	srv, err := cloudrelay.NewServer(cloudrelay.ServerConfig{Admin: testAdminCredential})
-	if err != nil {
-		return nil, "", err
-	}
-	rs, err := bridge.StartRelayWithProtocol("127.0.0.1:0", 1, srv)
-	if err != nil {
-		return nil, "", err
-	}
-	return rs, rs.LocalAddr().String(), nil
 }
 
 // writeCredentialFile writes a credential as lowercase hex to path (0600).

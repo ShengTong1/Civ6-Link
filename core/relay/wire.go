@@ -2,6 +2,8 @@
 package relay
 
 import (
+	"civlink/core/icv6frame"
+
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -18,8 +20,8 @@ const (
 	TagSize         = 16
 	MaxDatagram     = 1232
 	ControlChannel  = 255
-	MaxChannel      = 4
-	FragmentPayload = 1136
+	MaxChannel      = icv6frame.DiscoveryChannels
+	FragmentPayload = icv6frame.DefaultFragPayload
 )
 
 type Kind byte
