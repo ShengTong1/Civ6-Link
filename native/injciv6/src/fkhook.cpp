@@ -217,7 +217,7 @@ static bool nic_pinned_failed() {
 }
 
 /* Send one datagram honoring the NIC policy. In auto mode this is exactly the
- * legacy o_sendto path. In pinned mode it uses WSASendMsg with pktinfo for the
+ * ordinary o_sendto path. In pinned mode it uses WSASendMsg with pktinfo for the
  * exact source/interface; a failure is counted and reported (never falls back). */
 static int nic_send(SOCKET s, int family, const sockaddr *to, int tolen, const uint8_t *data, int len) {
     ResolvedNIC nic;
@@ -1199,7 +1199,7 @@ static void reload_config(bool is_reload) {
     apply_patch_setting(c.enable_engine_patch);
     LOGI("config %s (%s): role=%s mode=%s host=%s%s game_port=%u discovery=%u p2p=%s fanout=%s patch=%s seq=%u",
          is_reload ? "reloaded" : "loaded",
-         src == CFG_JSON ? "json" : (src == CFG_LEGACY ? "legacy txt" : "defaults"), role_name(c.role),
+         src == CFG_JSON ? "json" : "defaults", role_name(c.role),
          mode_name(c.mode), c.host_address.empty() ? "(none)" : c.host_address.c_str(),
          hosts.empty() ? "" : (" -> " + hosts[0].str()).c_str(), c.game_port, c.discovery_port_base,
          c.enable_p2p ? "on" : "off", c.vlan_broadcast_fanout ? "on" : "off", c.enable_engine_patch ? "on" : "off",

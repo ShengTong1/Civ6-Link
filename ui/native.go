@@ -22,23 +22,18 @@ const (
 )
 
 type playPanel struct {
-	input          *walk.LineEdit
-	instructions   *walk.TextEdit
-	copy, join     *walk.PushButton
-	injectRole     *walk.ComboBox
-	injectHost     *walk.LineEdit
-	injectPatch    *walk.CheckBox
-	injectBtn      *walk.PushButton
-	injectRemove   *walk.PushButton
-	injectNote     *walk.Label
-	injecting      bool
-	bridgeToggle   *walk.CheckBox
-	bridgeSettings *walk.PushButton
-	bridgeInvite   *walk.LineEdit
-	bridgeGenerate *walk.PushButton
-	bridgeCopy     *walk.PushButton
-	bridgeNote     *walk.Label
-	bridgeSession  *bridgeInjection
+	input           *walk.LineEdit
+	instructions    *walk.TextEdit
+	copy, join      *walk.PushButton
+	injectRole      *walk.ComboBox
+	injectHost      *walk.LineEdit
+	injectPatch     *walk.CheckBox
+	injectBtn       *walk.PushButton
+	injectRemove    *walk.PushButton
+	injectNote      *walk.Label
+	injecting       bool
+	injectNIC       *walk.PushButton
+	injectNICStatus *walk.Label
 	// Live patch status from the read-only core/ipc snapshot.
 	injectStatus *walk.Label
 	injectPeers  *walk.Label
@@ -50,23 +45,19 @@ func (a *app) playPage() TabPage {
 		heading("文明 VI 注入联机"),
 		note("以管理员身份运行 CivLink，先启动游戏并停留在主菜单，再注入网络组件。房主和客机都需注入，然后在游戏中打开「多人模式 → 局域网」。"),
 		bar(Label{Text: "身份"},
-			ComboBox{AssignTo: &p.injectRole, Model: []string{"客机", "房主"}, MinSize: Size{Width: 96}, OnCurrentIndexChanged: a.changeBridgeRole},
+			ComboBox{AssignTo: &p.injectRole, Model: []string{"客机", "房主"}, MinSize: Size{Width: 96}, OnCurrentIndexChanged: a.updateDirectControls},
 			Label{Text: "房主地址"},
 			LineEdit{AssignTo: &p.injectHost, StretchFactor: 1, MaxLength: 255, CueBanner: "房主的 IP 或域名（房主可留空）"}),
-		bar(CheckBox{AssignTo: &p.bridgeToggle, Text: "旧版 Bridge（CLB2）中继及辅助打洞", OnClicked: a.toggleBridge},
-			PushButton{AssignTo: &p.bridgeSettings, Text: "中继设置", OnClicked: a.showBridgeSettings}),
-		bar(LineEdit{AssignTo: &p.bridgeInvite, StretchFactor: 1, MaxLength: maxBridgeInvite, PasswordMode: true, CueBanner: "客机粘贴 CLB2 邀请"},
-			PushButton{AssignTo: &p.bridgeGenerate, Text: "生成邀请", OnClicked: a.generateBridgeInvite},
-			PushButton{AssignTo: &p.bridgeCopy, Text: "复制邀请", OnClicked: a.copyBridgeInvite}),
-		note("关闭旧版 Bridge 时使用普通直连。跨网或没有公网 IPv6 时推荐使用「云中继」页。启用旧版 Bridge 时，房主配置中继并生成邀请，客机粘贴邀请。"),
-		Label{AssignTo: &p.bridgeNote, TextColor: dim, Text: "Bridge：未启动"},
+		note("跨网联机可使用「云中继」页。"),
 		bar(CheckBox{AssignTo: &p.injectPatch, Text: "引擎内存补丁", Checked: true}, HSpacer{},
 			PushButton{AssignTo: &p.injectBtn, Text: "注入游戏", Enabled: false, MinSize: Size{Height: 31}, OnClicked: a.doInject},
 			PushButton{AssignTo: &p.injectRemove, Text: "移除注入", Enabled: false, MinSize: Size{Height: 31}, OnClicked: a.doRemove},
+			PushButton{AssignTo: &p.injectNIC, Text: "网卡设置", OnClicked: a.showNICSettings},
 			action("刷新状态", a.refreshInject)),
 		Label{AssignTo: &p.injectNote, TextColor: teal, Text: injectStatusNote("正在检查游戏进程…")},
 		Label{AssignTo: &p.injectStatus, TextColor: dim, Text: "补丁状态：等待注入后读取"},
 		Label{AssignTo: &p.injectPeers, TextColor: dim, Text: "对端：等待注入后读取"},
+		Label{AssignTo: &p.injectNICStatus, TextColor: dim, Text: nicStatusText(nil)},
 		bar(heading("和 Steam 好友一起开局"), HSpacer{}, action("用 Steam 启动文明 VI", func() { a.launch(false) })),
 		note("异地开局优先使用游戏自带的互联网模式。房主创建大厅后，通过 Steam 好友邀请或游戏内加入码组队。"),
 		bar(LineEdit{AssignTo: &p.input, StretchFactor: 1, CueBanner: "游戏内加入码，或完整的 Steam 大厅链接", MaxLength: 256, OnTextChanged: a.updatePlay},

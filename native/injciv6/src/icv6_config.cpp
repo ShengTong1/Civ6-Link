@@ -238,7 +238,7 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
             }
         }
     } reject_cloud{out, cloud_requested};
-    c.bridge_discovery_base = 0; /* omission also disables Bridge discovery on reload */
+    c.bridge_discovery_base = 0; /* omission clears the discovery override on reload */
     /* NIC policy fields default to auto/empty when omitted on reload. */
     c.nic_policy.clear();
     c.nic_adapter_id.clear();
@@ -375,29 +375,6 @@ bool parse_config_json(const std::string &text, Config &out, std::string &err) {
     return true;
 }
 
-bool parse_legacy_config(const std::string &text, Config &out) {
-    /* first whitespace separated token */
-    size_t b = text.find_first_not_of(" \t\r\n\xEF\xBB\xBF");
-    if (b == std::string::npos) return false;
-    size_t e = text.find_first_of(" \t\r\n", b);
-    std::string tok = text.substr(b, e == std::string::npos ? std::string::npos : e - b);
-    if (tok.empty()) return false;
-    if (tok == "255.255.255.255") {
-        out.role = ICV6_ROLE_CLIENT;
-        out.mode = ICV6_MODE_VLAN_BROADCAST;
-        out.host_address.clear();
-    } else if (tok == "::" || tok == "::0" || tok == "0.0.0.0" || tok == "[::]") {
-        out.role = ICV6_ROLE_HOST;
-        out.mode = ICV6_MODE_AUTO;
-        out.host_address.clear();
-    } else {
-        out.role = ICV6_ROLE_CLIENT;
-        out.mode = ICV6_MODE_AUTO;
-        out.host_address = tok;
-    }
-    return true;
-}
-
 /* ======================= file handling ======================= */
 
 static std::wstring env_override() {
@@ -463,9 +440,7 @@ static uint64_t file_mtime(const std::wstring &path) {
 }
 
 uint64_t config_mtime() {
-    uint64_t m = file_mtime(config_json_path());
-    if (m == 0 && env_override().empty()) m = file_mtime(config_dir() + L"\\" + ICV6_LEGACY_CONFIG);
-    return m;
+    return file_mtime(config_json_path());
 }
 
 ConfigSource load_config(Config &out, std::string &err) {
@@ -484,15 +459,6 @@ ConfigSource load_config(Config &out, std::string &err) {
     if (!json_missing) {
         err = "could not read injciv6-config.json";
         return CFG_JSON;
-    }
-    if (env_override().empty() && read_file_utf8(config_dir() + L"\\" + ICV6_LEGACY_CONFIG, text)) {
-        Config c;
-        if (parse_legacy_config(text, c)) {
-            out = c;
-            return CFG_LEGACY;
-        }
-        err = "legacy config empty";
-        return CFG_LEGACY;
     }
     out = Config();
     return CFG_DEFAULT;

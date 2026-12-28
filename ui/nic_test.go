@@ -2,6 +2,7 @@ package ui
 
 import (
 	"civlink/core/inject"
+	"civlink/core/ipc"
 	"civlink/core/netx"
 	"net/netip"
 	"path/filepath"
@@ -9,7 +10,7 @@ import (
 )
 
 func TestNICSelectionAutoUnchanged(t *testing.T) {
-	// Auto selection must leave the inject config untouched (backward compatible).
+	// Auto selection must leave the inject config in auto mode.
 	c := inject.DefaultConfig()
 	c.NICPolicy = "pinned"
 	c.NICAdapterID = "{STALE}"
@@ -92,13 +93,10 @@ func TestNICOptionLabel(t *testing.T) {
 }
 
 func TestNICStatusText(t *testing.T) {
-	if s := nicStatusText(nil); !contains(s, "旧版") {
-		t.Fatalf("nil view should mention old DLL: %q", s)
+	if s := nicStatusText(nil); !contains(s, "等待注入") {
+		t.Fatalf("nil view should show unavailable state: %q", s)
 	}
-	if s := nicStatusText(&ipcSnapshotView{NICAvailable: false}); !contains(s, "旧版") {
-		t.Fatalf("unavailable should mention old DLL: %q", s)
-	}
-	v := &ipcSnapshotView{NICAvailable: true, NICMode: 1, NICStatus: 1, NICIfIndex4: 5, NICIfIndex6: 6, NICDrops: 3}
+	v := &ipc.Snapshot{NICMode: 1, NICStatus: 1, NICIfIndex4: 5, NICIfIndex6: 6, NICDrops: 3}
 	s := nicStatusText(v)
 	for _, want := range []string{"固定", "已生效", "if4=5", "丢弃=3"} {
 		if !contains(s, want) {

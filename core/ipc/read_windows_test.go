@@ -33,21 +33,28 @@ func TestPublishedSnapshot(t *testing.T) {
 	if _, err := r.Read(pid); err == nil {
 		t.Fatal("invalid magic accepted")
 	}
-	*src = rawState{Pid: pid, Magic: IPCMagic, StructSize: StateSize, AbiVersion: IPCABIVersion + 1}
-	if _, err := r.Read(pid); err == nil {
-		t.Fatal("incompatible ABI")
+	*src = rawState{Pid: pid, Magic: IPCMagic, StructSize: StateSize}
+	for _, version := range []uint32{2, IPCABIVersion + 1} {
+		src.AbiVersion = version
+		if _, err := r.Read(pid); err == nil {
+			t.Fatalf("accepted incompatible ABI %d", version)
+		}
 	}
 	src.AbiVersion = IPCABIVersion
 	src.Seq = 2
 	src.LastUpdateUnixMs = uint64(time.Now().UnixMilli())
 	src.PeerCount = 3
 	src.Flags = FlagLobbyActive
+	src.NICMode, src.NICStatus, src.NICIfIndex4, src.NICDrops = 1, 1, 7, 2
 	for i := 0; i < 3; i++ {
 		src.Peers[i] = rawPeer{State: PeerConnected, Vip: [4]byte{192, 0, 2, byte(i + 1)}, RttMs: uint16(30 + i)}
 	}
 	snap, e := r.Read(pid)
 	if e != nil || len(snap.Peers) != 3 || snap.Peers[2].RTT != 32 || !snap.Alive || !snap.Has(FlagLobbyActive) {
 		t.Fatal(snap, e)
+	}
+	if snap.NICMode != 1 || snap.NICStatus != 1 || snap.NICIfIndex4 != 7 || snap.NICDrops != 2 {
+		t.Fatalf("did not decode NIC state: %+v", snap)
 	}
 	src.Seq = 3
 	if _, err := r.Read(pid); err == nil {

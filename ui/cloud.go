@@ -155,9 +155,12 @@ func (c *cloudPanel) cloudConfig(patch bool) (inject.Config, error) {
 	if c.transport == nil {
 		return inject.Config{}, errors.New("云会话尚未就绪，请先创建或加入房间")
 	}
-	params := c.transport.Params()
+	return buildCloudInjectConfig(c.role, c.transport.Params(), c.nicSelection, patch)
+}
+
+func buildCloudInjectConfig(roomRole cloudRole, params relay.SessionParams, sel nicSelection, patch bool) (inject.Config, error) {
 	role := "host"
-	if c.role == cloudRoleGuest {
+	if roomRole == cloudRoleGuest {
 		role = "client"
 	}
 	cfg, err := inject.CloudConfig(inject.CloudParams{
@@ -167,7 +170,7 @@ func (c *cloudPanel) cloudConfig(patch bool) (inject.Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	applyNICToInjectConfig(&cfg, c.nicSelection)
+	applyNICToInjectConfig(&cfg, sel)
 	return cfg, cfg.Validate()
 }
 
@@ -241,10 +244,10 @@ func (a *app) cloudPage() TabPage {
 		bar(Label{Text: "身份"},
 			ComboBox{AssignTo: &c.roleCombo, Model: []string{"房主", "客机"}, MinSize: Size{Width: 96}, OnCurrentIndexChanged: a.cloudRoleChanged},
 			Label{Text: "中继地址"},
-			LineEdit{AssignTo: &c.relayEdit, StretchFactor: 1, MaxLength: maxBridgeEndpoint, CueBanner: "host:port，例如 43.155.178.217:34800"}),
+			LineEdit{AssignTo: &c.relayEdit, StretchFactor: 1, MaxLength: maxCloudEndpoint, CueBanner: "host:port，例如 43.155.178.217:34800"}),
 		bar(Label{Text: "Profile"},
 			LineEdit{AssignTo: &c.profileEdit, MinSize: Size{Width: 140}, MaxLength: maxCloudProfileLen, CueBanner: "default"},
-			PushButton{Text: "网卡设置", OnClicked: a.showCloudNIC},
+			PushButton{Text: "网卡设置", OnClicked: a.showNICSettings},
 			PushButton{Text: "保存设置", OnClicked: a.saveCloudSettings}),
 		bar(Label{Text: "开房凭据"},
 			LineEdit{AssignTo: &c.adminEdit, StretchFactor: 1, PasswordMode: true, CueBanner: "房主：安装时生成的开房凭据（64 位十六进制）"},
@@ -381,11 +384,6 @@ func (a *app) saveCloudSettings() {
 	a.say("已保存云中继设置。")
 }
 
-// showCloudNIC explains that the NIC selection is shared with the Bridge settings.
-func (a *app) showCloudNIC() {
-	a.say("网卡选择沿用「旧版 Bridge」中继设置中的固定网卡选项；auto 为系统默认。")
-}
-
 // cloudCreate creates a room as host using the admin credential.
 func (a *app) cloudCreate() {
 	c := &a.cloud
@@ -402,6 +400,7 @@ func (a *app) cloudCreate() {
 		return
 	}
 	c.mu.Lock()
+	sel := a.currentNICSelection()
 	c.state = cloudCreating
 	c.role = cloudRoleHost
 	c.lastErr = ""
@@ -410,7 +409,7 @@ func (a *app) cloudCreate() {
 
 	go func() {
 		client, err := relay.Dial(a.ctx, relay.ClientConfig{
-			Endpoint: s.RelayAddr, Admin: relay.Credential(admin), NICSelection: a.currentNICSelection().toNICSelection(),
+			Endpoint: s.RelayAddr, Admin: relay.Credential(admin), NICSelection: sel.toNICSelection(),
 		})
 		if err != nil {
 			a.post(func() {
@@ -437,6 +436,7 @@ func (a *app) cloudCreate() {
 			c.mu.Lock()
 			c.client = client
 			c.session = session
+			c.nicSelection = sel
 			c.settings = s
 			c.state = cloudConnected
 			if ierr == nil {
@@ -527,6 +527,7 @@ func (a *app) cloudJoin() {
 		return
 	}
 	c.mu.Lock()
+	sel := a.currentNICSelection()
 	c.state = cloudJoining
 	c.role = cloudRoleGuest
 	c.lastErr = ""
@@ -535,7 +536,7 @@ func (a *app) cloudJoin() {
 
 	go func() {
 		client, err := relay.Dial(a.ctx, relay.ClientConfig{
-			Endpoint: invite.RelayEndpoint, Invite: &invite, NICSelection: a.currentNICSelection().toNICSelection(),
+			Endpoint: invite.RelayEndpoint, Invite: &invite, NICSelection: sel.toNICSelection(),
 		})
 		if err != nil {
 			a.post(func() {
@@ -561,6 +562,7 @@ func (a *app) cloudJoin() {
 			c.mu.Lock()
 			c.client = client
 			c.session = session
+			c.nicSelection = sel
 			c.state = cloudConnected
 			c.mu.Unlock()
 			a.say("已加入云房间。请注入游戏后从局域网界面联机。")
@@ -618,6 +620,7 @@ func (a *app) cloudInject() {
 	client := c.client
 	state := c.state
 	role := c.role
+	sel := c.nicSelection
 	c.mu.Unlock()
 	if client == nil || state != cloudConnected {
 		a.say("请先创建或加入云房间")
@@ -672,14 +675,7 @@ func (a *app) cloudInject() {
 		bridge.SetClient(client, snap.PeerID, snap.HostPeerID)
 		bctx, bcancel := context.WithCancel(a.ctx)
 
-		roleName := "host"
-		if role == cloudRoleGuest {
-			roleName = "client"
-		}
-		cfg, cerr := inject.CloudConfig(inject.CloudParams{
-			Role: roleName, Pipe: params.Pipe, Nonce: params.NonceHex(), Generation: params.Generation,
-			BrokerPID: params.BrokerPID, Patch: true,
-		})
+		cfg, cerr := buildCloudInjectConfig(role, params, sel, true)
 		if cerr == nil {
 			cerr = inject.WriteConfig(inject.ConfigPath(g.Exe), cfg)
 		}
@@ -731,7 +727,6 @@ func (a *app) initCloud() {
 	}
 	c.mu.Lock()
 	c.settings = s
-	c.nicSelection = a.currentNICSelection()
 	c.mu.Unlock()
 	if c.roleCombo != nil {
 		c.roleCombo.SetCurrentIndex(0) // 房主

@@ -1,5 +1,5 @@
 /*
- * injciv6 v2 - DLL <-> GUI shared contract (ABI version 2)
+ * injciv6 v2 - DLL <-> GUI shared contract (ABI version 3)
  *
  * This header is plain C (usable from C, C++ and as a reference for Go
  * binary decoding). Everything is fixed width with explicit padding and
@@ -9,7 +9,6 @@
  * Reload event  : "Local\\InjCiv6Reload_<PID>"  (GUI SetEvent() after
  *                 atomically rewriting injciv6-config.json)
  * Config file   : <game exe dir>\\injciv6-config.json (UTF-8, no BOM required)
- *                 legacy fallback: <game exe dir>\\injciv6-config.txt
  * Log file      : <game exe dir>\\injciv6-log.txt (UTF-8)
  *
  * Byte order in SHARED MEMORY: native little-endian (x86/x64), except the
@@ -30,7 +29,7 @@ extern "C" {
 #endif
 
 #define ICV6_IPC_MAGIC        0x36564349u /* bytes "ICV6" in memory */
-#define ICV6_IPC_ABI_VERSION  3u /* v3 adds NIC status; v2 layout is identical minus NIC fields */
+#define ICV6_IPC_ABI_VERSION  3u
 #define ICV6_MAX_PEERS        32
 #define ICV6_LOG_LINES        32
 #define ICV6_LOG_LINE_LEN     160
@@ -38,7 +37,6 @@ extern "C" {
 #define ICV6_SHM_NAME_FMT     L"Local\\InjCiv6State_%lu"
 #define ICV6_RELOAD_EVENT_FMT L"Local\\InjCiv6Reload_%lu"
 #define ICV6_CONFIG_FILE      L"injciv6-config.json"
-#define ICV6_LEGACY_CONFIG    L"injciv6-config.txt"
 #define ICV6_LOG_FILE         L"injciv6-log.txt"
 
 /* Virtual IP plan: 169.254.254.0/24, host = .1, clients = .2-.254 */
@@ -186,7 +184,7 @@ typedef struct ICV6State {             /* 10304 bytes */
     char     host_address[128];        /*  160 UTF-8, configured host address */
     char     log_path[520];            /*  288 UTF-8 */
     char     last_error_msg[256];      /*  808 UTF-8 */
-    /* NIC status block (v3), occupies the former reserved2[24] at offset 1064. */
+    /* NIC status block at offset 1064. */
     uint8_t  nic_mode;                 /* 1064 ICV6_NIC_MODE_* */
     uint8_t  nic_status;               /* 1065 ICV6_NIC_STATUS_* */
     uint16_t nic_reserved0;            /* 1066 */

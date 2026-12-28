@@ -4,7 +4,8 @@
 package inject
 
 import (
-	"civlink/core/bridge"
+	"civlink/core/icv6frame"
+	"civlink/core/netx"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -150,7 +151,7 @@ func CloudConfig(p CloudParams) (Config, error) {
 	c.RelayLocalNonce = p.Nonce
 	c.RelayGeneration = p.Generation
 	c.RelayBrokerPID = p.BrokerPID
-	// Cloud mode does not use host address or Bridge discovery ports.
+	// Cloud mode carries discovery over the local pipe.
 	c.HostAddress = ""
 	c.BridgeDiscoveryBase = 0
 	if err := c.Validate(); err != nil {
@@ -190,6 +191,29 @@ func DefaultConfig() Config {
 }
 
 // Validate checks the fields that injciv6's parser would reject.
+// validateDiscoveryPorts checks the four optional client discovery destinations.
+func validateDiscoveryPorts(dataPort, base uint16) error {
+	last := int(base) + icv6frame.DiscoveryChannels - 1
+	if last > 65535 {
+		return errors.New("自定义发现端口范围超过 65535")
+	}
+	if int(dataPort) >= int(base) && int(dataPort) <= last {
+		return errors.New("自定义发现端口与数据端口重叠")
+	}
+	reserved := func(port int) bool {
+		return port == netx.GamePort || port >= netx.LobbyPortFirst && port <= netx.LobbyPortLast
+	}
+	if reserved(int(dataPort)) {
+		return fmt.Errorf("数据端口 %d 与游戏端口冲突", dataPort)
+	}
+	for port := int(base); port <= last; port++ {
+		if reserved(port) {
+			return fmt.Errorf("自定义发现端口 %d 与游戏端口冲突", port)
+		}
+	}
+	return nil
+}
+
 func (c Config) Validate() error {
 	switch c.Role {
 	case "host", "client":
@@ -205,10 +229,10 @@ func (c Config) Validate() error {
 		return errors.New("端口配置超出范围")
 	}
 	if c.BridgeDiscoveryBase != 0 {
-		if c.Role != bridge.RoleClient {
-			return errors.New("Bridge 发现端口仅用于客机")
+		if c.Role != "client" {
+			return errors.New("自定义发现端口仅用于客机")
 		}
-		if err := bridge.ValidateGuestBridgePorts(c.HostPort, c.BridgeDiscoveryBase); err != nil {
+		if err := validateDiscoveryPorts(c.HostPort, c.BridgeDiscoveryBase); err != nil {
 			return err
 		}
 	}
@@ -228,7 +252,7 @@ func (c Config) Validate() error {
 }
 
 // validateCloud checks the cloud transport fields. Empty transport means local
-// (legacy direct/Bridge behaviour) and imposes no constraint.
+// for direct mode and imposes no constraint.
 func (c Config) validateCloud() error {
 	switch c.Transport {
 	case "", "local":
@@ -313,7 +337,7 @@ func WriteConfig(path string, c Config) error {
 	return WriteConfigBytes(path, append(b, '\n'))
 }
 
-// WriteConfigBytes atomically restores a previously saved config verbatim.
+// WriteConfigBytes atomically writes configuration bytes.
 func WriteConfigBytes(path string, b []byte) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0600); err != nil {
