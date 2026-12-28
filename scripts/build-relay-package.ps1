@@ -26,7 +26,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist/relay-server'
 $stage = Join-Path $dist ('.stage-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($stage)
-$files = @('ARCH', 'civlink-relay', 'relay-install.sh', 'civlink-relay.service', 'README.md')
+$files = @('ARCH', 'civlink-relay', 'relay-install.sh', 'civlink-relay.service', 'README.md', 'CVLR_V2.md')
 $archives = @()
 $envKeys = @('GOOS', 'GOARCH', 'GOFLAGS', 'GOPROXY', 'GOSUMDB', 'GOTOOLCHAIN', 'CGO_ENABLED', 'GOAMD64', 'GOARM64')
 $savedEnvironment = @{}
@@ -48,6 +48,7 @@ try {
     Write-LfFile (Join-Path $stage 'relay-install.sh') ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'relay-install.sh')))
     Write-LfFile (Join-Path $stage 'civlink-relay.service') ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'civlink-relay.service')))
     Write-LfFile (Join-Path $stage 'README.md') ([IO.File]::ReadAllText((Join-Path $root 'docs/SERVER_DEPLOY.md')))
+    Write-LfFile (Join-Path $stage 'CVLR_V2.md') ([IO.File]::ReadAllText((Join-Path $root 'docs/CVLR_V2.md')))
     $entries = foreach ($name in ($files + 'SHA256SUMS')) {
         $mode = '0644'
         if ($name -in @('civlink-relay', 'relay-install.sh')) { $mode = '0755' }

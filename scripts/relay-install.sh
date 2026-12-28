@@ -7,6 +7,7 @@ export LC_ALL=C
 dir=/usr/local/lib/civlink-relay
 conf=/etc/civlink-relay
 env_file=$conf/relay.env
+cloud_file=$conf/cloud.env
 service=civlink-relay.service
 unit=/etc/systemd/system/$service
 
@@ -36,7 +37,7 @@ if [ "$action" = --uninstall ]; then
     fi
     rm -f "$dir/civlink-relay"
     if [ -d "$dir" ]; then rmdir "$dir" 2>/dev/null || :; fi
-    printf 'Uninstalled. Configuration and service account retained. Token file: %s\n' "$env_file"
+    printf 'Uninstalled. Configuration and service account retained. Credential files: %s and %s\n' "$env_file" "$cloud_file"
     exit 0
 fi
 
@@ -111,6 +112,21 @@ fi
 chown root:root "$env_file"
 chmod 0600 "$env_file"
 
+if [ ! -e "$cloud_file" ]; then
+    admin=$(od -An -v -N32 -tx1 /dev/urandom | tr -d '[:space:]')
+    while [ "$admin" = 0000000000000000000000000000000000000000000000000000000000000000 ]; do
+        admin=$(od -An -v -N32 -tx1 /dev/urandom | tr -d '[:space:]')
+    done
+    case "$admin" in *[!0-9a-f]*) die 'Could not generate a cloud administrator credential.' ;; esac
+    [ "${#admin}" = 64 ] || die 'Could not generate a cloud administrator credential.'
+    temp_cloud=$(mktemp "$conf/.cloud.env.XXXXXX")
+    printf 'CIVLINK_CLOUD_ADMIN=%s\n' "$admin" > "$temp_cloud"
+    mv -f "$temp_cloud" "$cloud_file"
+    unset admin
+fi
+chown root:root "$cloud_file"
+chmod 0600 "$cloud_file"
+
 # Stage replacements on the target filesystems, so each rename is atomic.
 bin_stage=''
 unit_stage=''
@@ -177,7 +193,7 @@ done
 if [ "$action" = install ]; then systemctl enable "$service"; fi
 changed=0
 
-printf 'Service ready. Permit inbound UDP 34800 (relay) and UDP 3478 (STUN) in the cloud security group and host firewall.\n'
+printf 'Service ready. Permit inbound UDP 34800 (relay). Legacy STUN clients also need UDP 3478. CVLR v2 is plaintext, unencrypted.\n'
 if command -v ufw >/dev/null; then
     printf 'UFW examples: sudo ufw allow 34800/udp; sudo ufw allow 3478/udp\n'
 fi
@@ -187,3 +203,4 @@ if command -v firewall-cmd >/dev/null; then
     printf '  sudo firewall-cmd --reload\n'
 fi
 printf 'Token file: %s\nView privately: sudo cat %s\n' "$env_file" "$env_file"
+printf 'Cloud administrator credential (view privately): sudo cat %s\n' "$cloud_file"
