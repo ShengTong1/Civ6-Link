@@ -22,6 +22,7 @@ const version = "2.0.3"
 type app struct {
 	play                                                                playPanel
 	lan                                                                 lanPanel
+	cloud                                                               cloudPanel
 	ctx                                                                 context.Context
 	mw                                                                  *walk.MainWindow
 	tabs                                                                *walk.TabWidget
@@ -100,7 +101,7 @@ func Run(demo, smoke bool) error {
 		Background: SolidColorBrush{Color: walk.RGB(242, 246, 249)}, Layout: VBox{Margins: Margins{Left: 16, Right: 16, Top: 12, Bottom: 10}, Spacing: 10},
 		Children: []Widget{
 			bar(Label{Text: "CivLink", Font: Font{Family: "Segoe UI", PointSize: 21, Bold: true}, TextColor: ink}, Label{Text: "2.0.3  /  文明 VI 联机助手", TextColor: teal}, HSpacer{}, Label{AssignTo: &a.game, Text: "本机模式", TextColor: dim}),
-			TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []TabPage{a.playPage(), a.lanPage(), a.joinPage(), a.hostPage(), a.monitorPage(), a.diagnosticsPage(), a.testPage()}},
+			TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []TabPage{a.playPage(), a.lanPage(), a.joinPage(), a.hostPage(), a.cloudPage(), a.monitorPage(), a.diagnosticsPage(), a.testPage()}},
 			Label{AssignTo: &a.footer, Text: "本机处理  ·  不自动上传诊断，不修改游戏或防火墙", TextColor: dim},
 		}}
 	if icon != nil {
@@ -126,6 +127,7 @@ func Run(demo, smoke bool) error {
 	a.updateBridgeControls()
 	a.updatePlay()
 	a.loadLAN()
+	a.initCloud()
 	a.refreshAddresses()
 	a.invalidate()
 	a.tick()
@@ -160,6 +162,10 @@ func Run(demo, smoke bool) error {
 	}()
 	a.mw.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
 		if !a.stopBridgeInjection() {
+			*canceled = true
+			return
+		}
+		if !a.stopCloudSession() {
 			*canceled = true
 			return
 		}
