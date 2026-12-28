@@ -17,7 +17,10 @@ void log_close();
 void log_set_level(int level);
 int log_get_level();
 void log_set_sink(LogSink sink); /* receives every formatted line (without newline) */
-void logf(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+void logf(int level, const char *fmt, ...);
 
 inline bool log_enabled(int level) { return level <= log_get_level(); }
 

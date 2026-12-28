@@ -4,13 +4,28 @@
 #pragma once
 
 #include <stdint.h>
+#include <array>
 #include <string>
 
 namespace icv6 {
 
 constexpr int kBridgeDiscoveryPortCount = 4; /* Guest Bridge discovery channels */
 
+struct RelayConfig {
+    std::string pipe;                 /* bare local pipe name */
+    std::array<uint8_t, 16> nonce{};
+    uint64_t generation = 0;
+    uint32_t broker_pid = 0;
+
+    bool operator==(const RelayConfig &other) const {
+        return pipe == other.pipe && nonce == other.nonce &&
+               generation == other.generation && broker_pid == other.broker_pid;
+    }
+};
+
 struct Config {
+    bool cloud = false;
+    RelayConfig relay;
     int version = 2;
     int role = 0;                 /* ICV6Role */
     int mode = 0;                 /* ICV6Mode */
@@ -36,8 +51,8 @@ struct Config {
 
 enum ConfigSource { CFG_DEFAULT = 0, CFG_JSON = 1, CFG_LEGACY = 2 };
 
-/* Pure parsers (unit tested). On error `err` is filled and false returned;
- * `out` keeps the fields parsed so far on top of its previous content. */
+/* Invalid settings preserve the previous config, except cloud errors close
+ * the cloud session and clear its pipe credentials. */
 bool parse_config_json(const std::string &text, Config &out, std::string &err);
 bool parse_legacy_config(const std::string &text, Config &out);
 

@@ -35,6 +35,7 @@ static uint16_t clamp_rtt(uint64_t now, uint64_t ts) {
 static WireAddr to_wire(const Endpoint &e) {
     WireAddr w;
     memset(&w, 0, sizeof(w));
+    if (e.is_relay()) return w;
     w.family = e.family;
     w.port = e.port;
     memcpy(w.addr, e.addr, 16);
@@ -60,7 +61,20 @@ void OverlayEngine::set_config(const EngineConfig &cfg) {
     bool hosts_changed = cfg.host_eps.size() != cfg_.host_eps.size();
     for (size_t i = 0; !hosts_changed && i < cfg.host_eps.size(); i++)
         hosts_changed = cfg.host_eps[i] != cfg_.host_eps[i];
+    const bool transport_changed = cfg_.cloud != cfg.cloud;
+    const bool role_changed = cfg_.role != cfg.role;
     cfg_ = cfg;
+    if (cfg_.cloud) {
+        cfg_.enable_p2p = false;
+        cfg_.bridge_discovery_base = 0;
+        cfg_.host_eps.clear();
+        cfg_.bcast_v4.clear();
+    }
+    if (transport_changed || (cfg_.cloud && role_changed)) {
+        relay_resume_host_ = {};
+        clear_relay_session();
+        game_role_ = cfg_.role;
+    }
     if (hosts_changed) {
         /* forget discovered candidates that are not the active host, the new
          * address gets the canonical 169.254.254.1 presentation */
@@ -92,7 +106,8 @@ bool OverlayEngine::p2p_allowed() const {
 }
 
 bool OverlayEngine::send(int chan, const Endpoint &to, const uint8_t *data, int len) {
-    if (chan < 0 || !chans_.count(chan) || !to.valid()) return false;
+    if (chan < 0 || !chans_.count(chan) || !to.valid() || cfg_.cloud != to.is_relay()) return false;
+    if (cfg_.cloud && (!relay_local_peer_ || !relay_host_peer_)) return false;
     return io_->send_real(chan, to, data, len);
 }
 
@@ -177,13 +192,31 @@ void OverlayEngine::close_channel(int chan, uint64_t now) {
         }
         game_chan_ = -1;
         game_port_ = 0;
+        relay_resume_host_ = {};
         natives_.clear();
     } else if (kind == CHAN_LOBBY_HOST && chan == lobby_host_chan_) {
         lobby_host_chan_ = -1;
         lobby_port_ = 0;
-        disc_by_ep_.clear();
-        disc_by_vip_.clear();
+        if (cfg_.cloud) {
+            for (const auto &kv : chans_) {
+                if (kv.first == chan || kv.second.kind != CHAN_LOBBY_HOST) continue;
+                lobby_host_chan_ = kv.first;
+                lobby_port_ = kv.second.port;
+                break;
+            }
+        } else {
+            disc_by_ep_.clear();
+            disc_by_vip_.clear();
+        }
         LOGI("overlay: host lobby closed");
+    }
+    if (cfg_.cloud && kind == CHAN_LOBBY_HOST) {
+        for (auto route = disc_by_ep_.begin(); route != disc_by_ep_.end();) {
+            if (route->first.port != it->second.port) { ++route; continue; }
+            io_->discard_virtual(route->second);
+            disc_by_vip_.erase(route->second);
+            route = disc_by_ep_.erase(route);
+        }
     }
     chans_.erase(it);
     delayed_.erase(std::remove_if(delayed_.begin(), delayed_.end(),
@@ -203,7 +236,17 @@ SendResult OverlayEngine::on_game_send(int chan, const Endpoint &to, const uint8
         if (overlay_addr) { stats_.dropped++; return SR_DROPPED; }
         return SR_PASSTHROUGH;
     }
-    if (len < 0 || len > kMaxPayload) return overlay_addr ? SR_DROPPED : SR_PASSTHROUGH;
+    if (cfg_.cloud && (a >> 24) == 127 && !is_overlay_any_version(data, len) &&
+        !(len >= 4 && (memcmp(data, kLobbyReq, 4) == 0 || memcmp(data, kLobbyResp, 4) == 0)))
+        return SR_PASSTHROUGH;
+    if (len < 0 || len > kMaxPayload) {
+        if (overlay_addr || cfg_.cloud) { stats_.dropped++; return SR_DROPPED; }
+        return SR_PASSTHROUGH;
+    }
+    if (cfg_.cloud && it->second.kind == CHAN_GAME && chan != game_chan_) {
+        stats_.dropped++;
+        return SR_DROPPED;
+    }
     SendResult r = SR_PASSTHROUGH;
     switch (it->second.kind) {
     case CHAN_GAME:
@@ -213,7 +256,7 @@ SendResult OverlayEngine::on_game_send(int chan, const Endpoint &to, const uint8
     case CHAN_LOBBY_CLIENT: r = client_lobby_send(chan, to, data, len, now); break;
     }
     /* hard guarantee: overlay address space never leaks to the system stack */
-    if (r == SR_PASSTHROUGH && overlay_addr) {
+    if (r == SR_PASSTHROUGH && (overlay_addr || cfg_.cloud)) {
         stats_.dropped++;
         r = SR_DROPPED;
     }
@@ -225,6 +268,16 @@ void OverlayEngine::on_real_receive(int chan, const Endpoint &from, const uint8_
     CsGuard g(cs_);
     auto it = chans_.find(chan);
     if (it == chans_.end() || len < 0) return;
+    if (cfg_.cloud) {
+        if (from.family == 1 && (from.v4_u32() >> 24) == 127 &&
+            !is_overlay_any_version(data, len) &&
+            !(len >= 4 && (memcmp(data, kLobbyReq, 4) == 0 || memcmp(data, kLobbyResp, 4) == 0)))
+            io_->deliver(chan, from, data, len);
+        else
+            stats_.dropped++;
+        return;
+    }
+    if (from.is_relay()) { stats_.dropped++; return; }
     if (is_overlay_any_version(data, len) && !is_overlay(data, len)) {
         stats_.dropped++;
         LOGD("overlay: dropped packet with foreign protocol version %u from %s", data[5], from.str().c_str());
@@ -243,6 +296,129 @@ void OverlayEngine::on_real_receive(int chan, const Endpoint &from, const uint8_
     case CHAN_LOBBY_HOST: host_lobby_receive(chan, from, data, len, now); break;
     case CHAN_LOBBY_CLIENT: client_lobby_receive(chan, from, data, len, now); break;
     }
+}
+
+void OverlayEngine::clear_relay_session() {
+    relay_local_peer_ = relay_host_peer_ = 0;
+    host_reset_session(0);
+    client_reset_session();
+    host_selected_ = false;
+    host_ep_ = {};
+    last_search_ = last_host_rx_ = 0;
+    cands_.clear();
+    delayed_.clear();
+    disc_by_ep_.clear();
+    disc_by_vip_.clear();
+    overlay_aware_.clear();
+    natives_.clear();
+    cloud_search_conflict_until_ = {};
+    for (auto &kv : chans_) kv.second.cloud_search_until = {};
+    io_->discard_virtual(0);
+}
+
+bool OverlayEngine::relay_ready(uint32_t local_peer, uint32_t host_peer) {
+    CsGuard g(cs_);
+    if (!cfg_.cloud || !local_peer || !host_peer || (local_peer == host_peer) != (cfg_.role == ICV6_ROLE_HOST))
+        return false;
+    relay_local_peer_ = local_peer;
+    relay_host_peer_ = host_peer;
+    if (!is_host_role() && game_chan_ >= 0 && relay_resume_host_.relay_peer_id == host_peer)
+        client_select_host(relay_resume_host_, relay_resume_present_, 0);
+    relay_resume_host_ = {};
+    return true;
+}
+
+void OverlayEngine::relay_disconnected() {
+    CsGuard g(cs_);
+    if (!cfg_.cloud) return;
+    if (host_selected_ && host_ep_.is_relay()) {
+        relay_resume_host_ = host_ep_;
+        relay_resume_present_ = host_present_;
+    }
+    clear_relay_session();
+}
+
+bool OverlayEngine::relay_peer_gone(uint32_t peer, uint64_t now) {
+    CsGuard g(cs_);
+    if (!cfg_.cloud || !relay_local_peer_ || !peer) return false;
+    if (peer == relay_host_peer_) {
+        if (host_selected_) {
+            relay_resume_host_ = host_ep_;
+            relay_resume_present_ = host_present_;
+        }
+        clear_relay_session();
+        return true;
+    }
+    for (auto it = disc_by_ep_.begin(); it != disc_by_ep_.end();) {
+        if (it->first.relay_peer_id != peer) { ++it; continue; }
+        io_->discard_virtual(it->second);
+        disc_by_vip_.erase(it->second);
+        it = disc_by_ep_.erase(it);
+    }
+    for (const auto &kv : hpeers_) {
+        if (kv.second.ep.relay_peer_id != peer) continue;
+        const Vip vip = kv.first;
+        io_->discard_virtual(vip);
+        host_remove_peer(vip, now, "relay peer gone");
+        break;
+    }
+    return false;
+}
+
+void OverlayEngine::on_relay_receive(uint8_t channel, uint32_t peer, const uint8_t *p, int len, uint64_t now) {
+    CsGuard g(cs_);
+    const bool host = cfg_.role == ICV6_ROLE_HOST;
+    if (!cfg_.cloud || !relay_local_peer_ || !relay_host_peer_ || !peer || peer == relay_local_peer_ ||
+        (!host && peer != relay_host_peer_) || channel > kBridgeDiscoveryPortCount ||
+        len > kRelayHdrLen + kMaxPayload || !is_overlay(p, len)) {
+        stats_.dropped++;
+        return;
+    }
+
+    const uint8_t type = p[6];
+    const bool host_origin = (p[7] & HF_HOST_ORIGIN) != 0;
+    if (channel != 0) {
+        const size_t index = channel - 1;
+        const uint16_t port = cfg_.disc_base + static_cast<uint16_t>(index);
+        const ChanKind kind = host ? CHAN_LOBBY_HOST : CHAN_LOBBY_CLIENT;
+        const bool valid_request = type == MSG_DISCOVER_REQ && len == kDiscoverReqLen &&
+                                   memcmp(p + 16, kLobbyReq, 4) == 0;
+        const bool valid_response = type == MSG_DISCOVER_RESP && len >= kDiscoverRespHdr + 4 &&
+                                    get_vip(p + 8) == kHostVip && get16(p + 12) != 0 &&
+                                    memcmp(p + kDiscoverRespHdr, kLobbyResp, 4) == 0;
+        if (host_origin == host || (host ? !valid_request : !valid_response) ||
+            (!host && cloud_search_conflict_until_[index] > now)) {
+            stats_.dropped++;
+            return;
+        }
+        int target = -1;
+        for (const auto &kv : chans_) {
+            if (kv.second.kind != kind) continue;
+            const bool match = host ? kv.second.port == port : kv.second.cloud_search_until[index] > now;
+            if (!match) continue;
+            if (target >= 0) { stats_.dropped++; return; }
+            target = kv.first;
+        }
+        if (target < 0) { stats_.dropped++; return; }
+        const Endpoint from = Endpoint::relay(peer, port);
+        if (host) host_lobby_receive(target, from, p, len, now);
+        else client_lobby_receive(target, from, p, len, now);
+        return;
+    }
+
+    const bool allowed_host = type == MSG_JOIN_REQ || type == MSG_HEARTBEAT || type == MSG_LEAVE ||
+                              type == MSG_DIRECT_DATA || type == MSG_RELAY_DATA;
+    // A relayed client packet keeps its original header, while its pipe source is the host.
+    const bool allowed_client = type == MSG_RELAY_DATA ? !host_origin :
+        host_origin && (type == MSG_JOIN_ACK || type == MSG_HEARTBEAT_ACK || type == MSG_PEER_TABLE ||
+                        type == MSG_LEAVE || type == MSG_DIRECT_DATA);
+    if (game_chan_ < 0 || (host ? host_origin || !allowed_host : !allowed_client)) {
+        stats_.dropped++;
+        return;
+    }
+    const Endpoint from = Endpoint::relay(peer);
+    if (host) host_game_receive(game_chan_, from, p, len, now);
+    else client_game_receive(game_chan_, from, p, len, now);
 }
 
 void OverlayEngine::handle_probe(int chan, const Endpoint &from, const uint8_t *p, int len, bool host_side) {
@@ -365,10 +541,12 @@ int OverlayEngine::build_peer_entries(uint8_t *out, int max_entries) {
         const HostPeer &hp = kv.second;
         memset(&e, 0, sizeof(e));
         e.vip = hp.vip;
-        e.addr_family = hp.ep.family;
         e.peer_flags = hp.p2p_capable ? PF_P2P_CAPABLE : 0;
-        e.observed_port = hp.ep.port;
-        memcpy(e.observed_addr, hp.ep.addr, 16);
+        if (!hp.ep.is_relay()) {
+            e.addr_family = hp.ep.family;
+            e.observed_port = hp.ep.port;
+            memcpy(e.observed_addr, hp.ep.addr, 16);
+        }
         put_peer_entry(out + n * kPeerEntryLen, e);
         n++;
     }
@@ -407,7 +585,7 @@ void OverlayEngine::host_remove_peer(Vip vip, uint64_t now, const char *why) {
     auto it = hpeers_.find(vip);
     if (it == hpeers_.end()) return;
     LOGI("overlay: peer %s (%s) removed: %s", vip_str(vip).c_str(), it->second.ep.str().c_str(), why);
-    vip_cooldown_[vip] = Cooldown{now + t_.vip_cooldown, it->second.nonce};
+    vip_cooldown_[vip] = Cooldown{now + t_.vip_cooldown, it->second.nonce, it->second.ep.relay_peer_id};
     hpeers_.erase(it);
     table_seq_++;
     host_broadcast_table(now);
@@ -431,11 +609,32 @@ void OverlayEngine::host_game_receive(int chan, const Endpoint &from, const uint
         uint64_t nonce = get64(p + 8);
         Vip desired = get_vip(p + 16);
         uint16_t vport = get16(p + 20);
-        bool cap = (p[22] & 1) != 0;
+        bool cap = !cfg_.cloud && (p[22] & 1) != 0;
         if (nonce == 0) return;
         HostPeer *hp = nullptr;
-        for (auto &kv : hpeers_)
+        for (auto &kv : hpeers_) {
+            if (cfg_.cloud && ((kv.second.nonce == nonce) != (kv.second.ep == from))) {
+                stats_.dropped++;
+                return;
+            }
             if (kv.second.nonce == nonce) { hp = &kv.second; break; }
+        }
+        if (cfg_.cloud) {
+            if (desired && desired != kHostVip) {
+                HostPeer *claimed = host_peer_by_vip(desired);
+                if (claimed && claimed != hp) { stats_.dropped++; return; }
+            }
+            for (const auto &kv : vip_cooldown_) {
+                const Cooldown &old = kv.second;
+                if (old.until <= now) continue;
+                const bool same_peer = old.relay_peer == from.relay_peer_id;
+                if ((old.nonce == nonce) != same_peer || (kv.first == desired && !same_peer)) {
+                    stats_.dropped++;
+                    return;
+                }
+                if (same_peer) desired = kv.first;
+            }
+        }
         bool changed = false;
         if (!hp) {
             Vip v = host_alloc_vip(desired, nonce, now);
@@ -480,6 +679,7 @@ void OverlayEngine::host_game_receive(int chan, const Endpoint &from, const uint
         uint32_t ep = get32(p + 12);
         uint64_t ts = get64(p + 16);
         HostPeer *hp = host_peer_by_vip(v);
+        if (cfg_.cloud && hp && hp->ep != from) { stats_.dropped++; return; }
         if (!hp || ep != epoch_) {
             host_send_join_ack(chan, from, 0, 0, JOIN_REJOIN);
             return;
@@ -497,7 +697,7 @@ void OverlayEngine::host_game_receive(int chan, const Endpoint &from, const uint
         write_hdr(b, MSG_HEARTBEAT_ACK, hdr_flags_host());
         put32(b + 8, epoch_);
         put64(b + 12, ts);
-        b[20] = from.family;
+        b[20] = from.is_relay() ? 0 : from.family;
         b[21] = (uint8_t)std::min<size_t>(255, hpeers_.size());
         put16(b + 22, from.port);
         memcpy(b + 24, from.addr, 16);
@@ -511,7 +711,8 @@ void OverlayEngine::host_game_receive(int chan, const Endpoint &from, const uint
         Vip v = get_vip(p + 8);
         uint64_t nonce = get64(p + 12);
         HostPeer *hp = host_peer_by_vip(v);
-        if (hp && hp->nonce == nonce) host_remove_peer(v, now, "left");
+        if (hp && hp->nonce == nonce && (!cfg_.cloud || hp->ep == from)) host_remove_peer(v, now, "left");
+        else if (cfg_.cloud) stats_.dropped++;
         break;
     }
     case MSG_DIRECT_DATA: {
@@ -519,7 +720,7 @@ void OverlayEngine::host_game_receive(int chan, const Endpoint &from, const uint
         Vip src = get_vip(p + 8);
         uint16_t sport = get16(p + 12);
         HostPeer *hp = host_peer_by_vip(src);
-        if (!hp) {
+        if (!hp || (cfg_.cloud && hp->ep != from)) {
             stats_.dropped++;
             return;
         }
@@ -541,7 +742,7 @@ void OverlayEngine::host_game_receive(int chan, const Endpoint &from, const uint
         Vip dst = get_vip(p + 12);
         uint16_t sport = get16(p + 16);
         HostPeer *hp = host_peer_by_vip(src);
-        if (!hp) {
+        if (!hp || (cfg_.cloud && hp->ep != from)) {
             stats_.dropped++;
             return;
         }
@@ -591,10 +792,12 @@ void OverlayEngine::host_game_receive(int chan, const Endpoint &from, const uint
 
 SendResult OverlayEngine::host_game_send(int chan, const Endpoint &to, const uint8_t *data, int len, uint64_t now) {
     (void)now;
-    uint32_t a = to.v4_u32();
-    if (!vip_in_net(a)) return disc_in_net(a) ? SR_DROPPED : SR_PASSTHROUGH;
-    HostPeer *hp = host_peer_by_vip(a);
-    if (!hp) {
+    const uint32_t addr = to.v4_u32();
+    const bool broadcast = cfg_.cloud && (addr == vip_make(255) ||
+        (is_limited_broadcast(to) && to.port == game_port_));
+    if (!broadcast && !vip_in_net(addr)) return disc_in_net(addr) ? SR_DROPPED : SR_PASSTHROUGH;
+    HostPeer *hp = broadcast ? nullptr : host_peer_by_vip(addr);
+    if (!broadcast && !hp) {
         stats_.dropped++;
         return SR_DROPPED;
     }
@@ -604,11 +807,18 @@ SendResult OverlayEngine::host_game_send(int chan, const Endpoint &to, const uin
     put16(b + 12, game_port_);
     put16(b + 14, to.port);
     memcpy(b + kDirectHdrLen, data, (size_t)len);
-    if (send(chan, hp->ep, b, kDirectHdrLen + len)) {
-        stats_.tx_packets++;
-        stats_.tx_bytes += (uint64_t)len;
-        hp->tx_p++;
-        hp->tx_b += (uint64_t)len;
+    auto emit = [&](HostPeer &peer) {
+        if (send(chan, peer.ep, b, kDirectHdrLen + len)) {
+            stats_.tx_packets++;
+            stats_.tx_bytes += (uint64_t)len;
+            peer.tx_p++;
+            peer.tx_b += (uint64_t)len;
+        }
+    };
+    if (broadcast) {
+        for (auto &kv : hpeers_) emit(kv.second);
+    } else {
+        emit(*hp);
     }
     return SR_HANDLED;
 }
@@ -639,7 +849,7 @@ Vip OverlayEngine::disc_map_ep(const Endpoint &ep, uint64_t now) {
 void OverlayEngine::host_lobby_receive(int chan, const Endpoint &from, const uint8_t *p, int len, uint64_t now) {
     if (is_overlay(p, len)) {
         if (p[6] == MSG_DISCOVER_REQ && len >= kDiscoverReqLen) {
-            overlay_aware_[addr_key(from)] = now;
+            if (!cfg_.cloud) overlay_aware_[addr_key(from)] = now;
             Vip d = disc_map_ep(from, now);
             LOGD("overlay: discovery request from %s (as %s)", from.str().c_str(), vip_str(d).c_str());
             deliver(chan, d, from.port, p + 16, len - 16);
@@ -662,6 +872,11 @@ SendResult OverlayEngine::host_lobby_send(int chan, const Endpoint &to, const ui
     if (disc_in_net(a)) {
         auto it = disc_by_vip_.find(a);
         if (it == disc_by_vip_.end()) {
+            stats_.dropped++;
+            return SR_DROPPED;
+        }
+        if (cfg_.cloud && (!relay_local_peer_ || chans_.at(chan).port != it->second.ep.port ||
+                           len < 4 || memcmp(data, kLobbyResp, 4) != 0)) {
             stats_.dropped++;
             return SR_DROPPED;
         }
@@ -689,7 +904,7 @@ void OverlayEngine::host_tick(uint64_t now) {
     for (Vip v : dead) host_remove_peer(v, now, "timeout");
     for (auto &kv : hpeers_) {
         HostPeer &hp = kv.second;
-        if (now - hp.last_ping >= t_.host_rtt_ping) {
+        if (!cfg_.cloud && now - hp.last_ping >= t_.host_rtt_ping) {
             hp.last_ping = now;
             uint8_t b[kP2PLen];
             write_hdr(b, MSG_P2P_PING, hdr_flags_host());
@@ -949,7 +1164,11 @@ void OverlayEngine::client_game_receive(int chan, const Endpoint &from, const ui
         uint32_t epoch = get32(p + 24);
         int count = p[30];
         if (len < kJoinAckHdrLen + count * kPeerEntryLen) count = (len - kJoinAckHdrLen) / kPeerEntryLen;
-        if (!vip_in_net(assigned)) return;
+        if (!vip_in_net(assigned) ||
+            (cfg_.cloud && (assigned <= kHostVip || assigned == vip_make(255) || get_vip(p + 20) != kHostVip))) {
+            if (cfg_.cloud) stats_.dropped++;
+            return;
+        }
         if (!joined_ || local_vip_ != assigned || c_epoch_ != epoch)
             LOGI("overlay: joined host %s, our VIP %s, epoch %08x", host_ep_.str().c_str(), vip_str(assigned).c_str(),
                  epoch);
@@ -1013,7 +1232,7 @@ void OverlayEngine::client_game_receive(int chan, const Endpoint &from, const ui
         uint16_t sport = get16(p + 12);
         int plen = len - kDirectHdrLen;
         if (src == kHostVip) {
-            if (!from_host) { stats_.dropped++; return; }
+            if (!from_host || (cfg_.cloud && !joined_)) { stats_.dropped++; return; }
             last_host_rx_ = now;
             host_rx_p_++;
             host_rx_b_ += (uint64_t)plen;
@@ -1021,7 +1240,7 @@ void OverlayEngine::client_game_receive(int chan, const Endpoint &from, const ui
             return;
         }
         auto it = cpeers_.find(src);
-        if (it == cpeers_.end() || cfg_.drop_direct) { stats_.dropped++; return; }
+        if (cfg_.cloud || it == cpeers_.end() || cfg_.drop_direct) { stats_.dropped++; return; }
         ClientPeer &cp = it->second;
         cp.last_direct_rx = now;
         cp.last_rx = now;
@@ -1107,6 +1326,8 @@ SendResult OverlayEngine::client_game_send(int chan, const Endpoint &to, const u
         if (!(host_selected_ && a == host_present_)) {
             HostCandidate *c = cand_by_present(a);
             if (c) client_select_host(c->game_ep, a, now);
+            else if (a == kHostVip && cfg_.cloud && relay_host_peer_)
+                client_select_host(Endpoint::relay(relay_host_peer_, to.port), kHostVip, now);
             else if (a == kHostVip && !cfg_.host_eps.empty()) client_select_host(cfg_.host_eps[0], kHostVip, now);
             else {
                 stats_.dropped++;
@@ -1188,7 +1409,7 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
         stats_.dropped++;
         return SR_DROPPED;
     }
-    bool bcast = is_limited_broadcast(to);
+    bool bcast = cfg_.cloud || is_limited_broadcast(to);
     if (!bcast)
         for (uint32_t b : cfg_.bcast_v4)
             if (b == a) { bcast = true; break; }
@@ -1203,6 +1424,31 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
     write_hdr(req, MSG_DISCOVER_REQ, hdr_flags_client());
     put64(req + 8, nonce_);
     memcpy(req + 16, data, 4);
+
+    if (cfg_.cloud) {
+        if (cfg_.role != ICV6_ROLE_CLIENT || !relay_host_peer_ || idx >= kBridgeDiscoveryPortCount ||
+            cloud_search_conflict_until_[idx] > now) {
+            stats_.dropped++;
+            return SR_DROPPED;
+        }
+        bool conflict = false;
+        for (auto &kv : chans_) {
+            if (kv.first == chan || kv.second.cloud_search_until[idx] <= now) continue;
+            kv.second.cloud_search_until[idx] = 0;
+            conflict = true;
+        }
+        if (conflict) {
+            cloud_search_conflict_until_[idx] = now + t_.search_flag;
+            stats_.dropped++;
+            return SR_DROPPED;
+        }
+        if (!send(chan, Endpoint::relay(relay_host_peer_, to.port), req, kDiscoverReqLen)) {
+            stats_.dropped++;
+            return SR_DROPPED;
+        }
+        chans_.at(chan).cloud_search_until[idx] = now + t_.search_flag;
+        return SR_HANDLED;
+    }
 
     if (cfg_.bridge_discovery_base != 0) {
         if (idx < kBridgeDiscoveryPortCount) {
@@ -1301,12 +1547,12 @@ void OverlayEngine::snapshot(EngineSnapshot &out, uint64_t now) {
     auto ago = [&](uint64_t t) -> uint32_t { return t && now > t ? (uint32_t)std::min<uint64_t>(now - t, 0xFFFFFFFFu) : 0; };
     if (out.role == ICV6_ROLE_HOST) {
         out.local_vip = out.game_open ? kHostVip : 0;
-        out.joined = out.game_open;
+        out.joined = out.game_open && (!cfg_.cloud || relay_local_peer_ != 0);
         for (auto &kv : hpeers_) {
             const HostPeer &hp = kv.second;
             PeerView v;
             v.vip = hp.vip;
-            v.link = ICV6_LINK_HOST_DIRECT;
+            v.link = cfg_.cloud ? ICV6_LINK_RELAY : ICV6_LINK_HOST_DIRECT;
             v.state = ICV6_PEER_CONNECTED;
             v.ep = hp.ep;
             v.rtt = hp.rtt;
@@ -1323,7 +1569,7 @@ void OverlayEngine::snapshot(EngineSnapshot &out, uint64_t now) {
             PeerView v;
             v.vip = kHostVip;
             v.is_host = true;
-            v.link = ICV6_LINK_HOST_DIRECT;
+            v.link = cfg_.cloud ? ICV6_LINK_RELAY : ICV6_LINK_HOST_DIRECT;
             v.state = joined_ ? ICV6_PEER_CONNECTED : ICV6_PEER_CONNECTING;
             v.ep = host_ep_;
             v.rtt = host_rtt_;

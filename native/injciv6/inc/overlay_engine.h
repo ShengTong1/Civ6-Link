@@ -16,6 +16,7 @@
 #include "injciv6_ipc.h"
 #include "overlay_proto.h"
 
+#include <array>
 #include <deque>
 #include <map>
 #include <vector>
@@ -33,6 +34,7 @@ enum SendResult {
 struct EngineConfig {
     int role = ICV6_ROLE_CLIENT;
     int mode = ICV6_MODE_AUTO;
+    bool cloud = false;
     bool enable_p2p = true;
     bool fanout = true;
     uint16_t host_port = 62056;
@@ -51,6 +53,8 @@ public:
     virtual bool send_real(int chan, const Endpoint &to, const uint8_t *data, int len) = 0;
     virtual void deliver(int chan, const Endpoint &from, const uint8_t *data, int len) = 0;
     virtual uint64_t rand64() = 0;
+    /* VIP 0 clears all queued virtual deliveries. */
+    virtual void discard_virtual(Vip vip) { (void)vip; }
 };
 
 struct EngineStats {
@@ -113,6 +117,10 @@ public:
     SendResult on_game_send(int chan, const Endpoint &to, const uint8_t *data, int len, uint64_t now);
     void on_real_receive(int chan, const Endpoint &from, const uint8_t *data, int len, uint64_t now);
     void tick(uint64_t now);
+    bool relay_ready(uint32_t local_peer, uint32_t host_peer);
+    void relay_disconnected();
+    bool relay_peer_gone(uint32_t peer, uint64_t now);
+    void on_relay_receive(uint8_t channel, uint32_t peer, const uint8_t *data, int len, uint64_t now);
 
     void snapshot(EngineSnapshot &out, uint64_t now);
 
@@ -126,6 +134,7 @@ private:
     struct Chan {
         ChanKind kind;
         uint16_t port;
+        std::array<uint64_t, 4> cloud_search_until{};
     };
 
     /* ---- host side ---- */
@@ -188,9 +197,11 @@ private:
     struct Cooldown {
         uint64_t until;
         uint64_t nonce;
+        uint32_t relay_peer;
     };
 
     /* helpers (lock held) */
+    void clear_relay_session();
     bool is_host_role() const { return game_role_ == ICV6_ROLE_HOST; }
     uint8_t hdr_flags_host() const;
     uint8_t hdr_flags_client() const;
@@ -244,6 +255,8 @@ private:
     uint16_t game_port_ = 0, lobby_port_ = 0;
     EngineStats stats_;
     uint64_t nonce_;
+    uint32_t relay_local_peer_ = 0, relay_host_peer_ = 0;
+    std::array<uint64_t, 4> cloud_search_conflict_until_{};
 
     /* host */
     std::map<Vip, HostPeer> hpeers_;
@@ -259,7 +272,8 @@ private:
     /* client */
     std::vector<HostCandidate> cands_;
     bool host_selected_ = false;
-    Endpoint host_ep_;
+    Endpoint host_ep_, relay_resume_host_;
+    Vip relay_resume_present_ = kHostVip;
     Vip host_present_ = kHostVip;
     bool joined_ = false;
     Vip local_vip_ = 0;
