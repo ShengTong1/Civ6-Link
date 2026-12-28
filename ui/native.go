@@ -10,7 +10,8 @@ import (
 )
 
 const (
-	tabWAN = iota
+	tabHome = iota
+	tabWAN
 	tabPlay
 	tabLAN
 	tabJoin
@@ -32,12 +33,69 @@ type playPanel struct {
 	injectRemove *walk.PushButton
 	injectNote   *walk.Label
 	injecting    bool
+	// Live patch status from the read-only core/ipc snapshot.
+	injectStatus *walk.Label
+	injectPeers  *walk.Label
+	// Main tracks: a is CL2 (no injection), b is injciv6 (injection).
+	routeA, routeB     *walk.RadioButton
+	routeNote          *walk.Label
+	routeGoA, routeGoB *walk.PushButton
+}
+
+type homePanel struct {
+	chooseA, chooseB *walk.RadioButton
+	status           *walk.Label
+	goA, goB         *walk.PushButton
+}
+
+// homePage is the default landing page: the two main tracks side by side.
+func (a *app) homePage() TabPage {
+	h := &a.home
+	return page("首页 · 两条主轨",
+		heading("选择一条联机主轨"),
+		note("两条主轨并列，二选一。同时启动前会先确认另一条已彻底停止：EasyTier 进程退出、Wintun 卸载，或 injciv6 注入已卸载。"),
+		Composite{Layout: VBox{MarginsZero: true, Spacing: 4}, Children: []Widget{
+			RadioButton{AssignTo: &h.chooseA, Text: "路线 A  ·  CL2 / EasyTier（免注入）", OnClicked: func() { a.setRoute(routeA) }},
+			note("虚拟局域网 10.216.73.0/24，走 EasyTier 私有中继，默认纯 QUIC 中继，无需向游戏注入任何组件。"),
+		}},
+		Composite{Layout: VBox{MarginsZero: true, Spacing: 4}, Children: []Widget{
+			RadioButton{AssignTo: &h.chooseB, Text: "路线 B  ·  injciv6 注入（进程内覆盖网）", OnClicked: func() { a.setRoute(routeB) }},
+			note("向文明 VI 进程注入 hookdll64.dll，走 ICV6 覆盖网与引擎内存补丁；需要管理员权限与已启动的游戏。"),
+		}},
+		Label{AssignTo: &h.status, TextColor: dim, Text: "当前选择：路线 A。切换路线前会检查另一条是否仍在运行。"},
+		bar(PushButton{AssignTo: &h.goA, Text: "使用路线 A · 前往跨网联机", MinSize: Size{Width: 208, Height: 32}, OnClicked: a.startRouteA},
+			PushButton{AssignTo: &h.goB, Text: "使用路线 B · 前往注入联机", MinSize: Size{Width: 208, Height: 32}, OnClicked: a.startRouteB}),
+		note("选择会保存到本机，下次打开仍沿用。路线 A 纯中继默认关闭 P2P 实验开关，可在组网窗口中按需开启。"),
+	)
+}
+
+func (a *app) updateHome() {
+	if a.home.status == nil {
+		return
+	}
+	choice := a.routeChoice()
+	if choice == routeB {
+		a.home.status.SetText("当前选择：路线 B（injciv6 注入）。启动前会检查 EasyTier 进程与 Wintun 是否已停止。")
+	} else {
+		a.home.status.SetText("当前选择：路线 A（CL2，免注入）。启动前会检查 injciv6 注入是否已卸载。")
+	}
+	if a.home.chooseA != nil && a.home.chooseB != nil {
+		a.home.chooseA.SetChecked(choice == routeA)
+		a.home.chooseB.SetChecked(choice == routeB)
+	}
 }
 
 func (a *app) playPage() TabPage {
 	p := &a.play
 	return page("开始联机",
-		bar(heading("和朋友一起开局"), HSpacer{}, action("用 Steam 启动文明 VI", func() { a.launch(false) })),
+		heading("两条并列主轨：选择一条开始"),
+		note("路线 A 免注入，用虚拟局域网直进游戏原生局域网；路线 B 用 injciv6 注入，走进程内覆盖网。两条主轨互斥，切换前必须先停掉另一条。"),
+		bar(RadioButton{AssignTo: &p.routeA, Text: "路线 A  ·  CL2 / EasyTier（免注入，虚拟局域网）", OnClicked: func() { a.setRoute(routeA) }},
+			RadioButton{AssignTo: &p.routeB, Text: "路线 B  ·  injciv6 注入（进程内覆盖网）", OnClicked: func() { a.setRoute(routeB) }}),
+		bar(PushButton{AssignTo: &p.routeGoA, Text: "前往路线 A · 跨网联机", MinSize: Size{Width: 196, Height: 31}, OnClicked: a.startRouteA},
+			PushButton{AssignTo: &p.routeGoB, Text: "前往路线 B · 注入联机", MinSize: Size{Width: 196, Height: 31}, OnClicked: a.startRouteB}),
+		Label{AssignTo: &p.routeNote, TextColor: teal, Text: "已选择路线 A。路线 B 的运行状态会在启动前检查。"},
+		bar(heading("和 Steam 好友一起开局"), HSpacer{}, action("用 Steam 启动文明 VI", func() { a.launch(false) })),
 		note("异地开局优先使用游戏自带的互联网模式。房主创建大厅后，通过 Steam 好友邀请或游戏内加入码组队。"),
 		bar(LineEdit{AssignTo: &p.input, StretchFactor: 1, CueBanner: "游戏内加入码，或完整的 Steam 大厅链接", MaxLength: 256, OnTextChanged: a.updatePlay},
 			action("粘贴", func() {
@@ -64,8 +122,11 @@ func (a *app) playPage() TabPage {
 			PushButton{AssignTo: &p.injectBtn, Text: "注入游戏", MinSize: Size{Height: 31}, OnClicked: a.doInject},
 			PushButton{AssignTo: &p.injectRemove, Text: "移除注入", MinSize: Size{Height: 31}, OnClicked: a.doRemove},
 			action("刷新状态", a.refreshInject)),
-		Label{AssignTo: &p.injectNote, TextColor: teal, Text: "正在检查游戏进程…"})
+		Label{AssignTo: &p.injectNote, TextColor: teal, Text: "正在检查游戏进程…"},
+		Label{AssignTo: &p.injectStatus, TextColor: dim, Text: "补丁状态：等待注入后读取"},
+		Label{AssignTo: &p.injectPeers, TextColor: dim, Text: "对端：等待注入后读取"})
 }
+
 func (a *app) updatePlay() {
 	if !a.ready {
 		return

@@ -2,7 +2,9 @@ package ui
 
 import (
 	"civlink/core/inject"
+	"civlink/core/ipc"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -17,36 +19,86 @@ func (a *app) injectTool() (inject.Tool, error) {
 	return inject.Tools(exe), nil
 }
 
-// refreshInject checks the game process and whether our DLL is loaded.
+// adminHint is shown before any injection attempt when the process is not
+// elevated; the injector cannot load the DLL into another process otherwise.
+const adminHint = "当前不是管理员：注入需要管理员权限。请以管理员身份重新运行 CivLink 后再试。"
+
+// patchStatusText renders the patch bits and peer list from a live snapshot.
+func patchStatusText(s *ipc.Snapshot) (string, string) {
+	text, hit, miss := s.PatchSummary()
+	state := s.DllStateText()
+	prefix := "状态：" + state + "  ·  "
+	if s.LastError != "" {
+		prefix += "最近错误：" + s.LastError + "  ·  "
+	}
+	_ = hit
+	_ = miss
+	peers := "对端：0 位"
+	if len(s.Peers) > 0 {
+		var b strings.Builder
+		fmt.Fprintf(&b, "对端 %d 位：", len(s.Peers))
+		for i, p := range s.Peers {
+			if i > 0 {
+				b.WriteString("；")
+			}
+			fmt.Fprintf(&b, "%s %s", p.VIP, p.LinkText())
+		}
+		peers = b.String()
+	}
+	return prefix + text, peers
+}
+
+// refreshInject checks the game process, the helper files and the DLL state.
 func (a *app) refreshInject() {
 	if !a.ready {
 		return
 	}
 	p := &a.play
+	setStatus := func(line, peers string) {
+		if p.injectStatus != nil {
+			p.injectStatus.SetText(line)
+		}
+		if p.injectPeers != nil {
+			p.injectPeers.SetText(peers)
+		}
+	}
 	g, err := inject.FindGame()
 	if err != nil {
 		p.injectNote.SetText(err.Error())
 		p.injectBtn.SetEnabled(false)
 		p.injectRemove.SetEnabled(false)
+		setStatus("补丁状态：等待游戏启动后读取", "对端：—")
 		return
 	}
 	tool, err := a.injectTool()
 	if err == nil {
-		err = tool.Check()
+		// Checksums are verified on every refresh so a tampered helper file
+		// disables injection immediately instead of failing at click time.
+		err = tool.VerifyChecksums()
 	}
 	if err != nil {
 		p.injectNote.SetText(err.Error())
 		p.injectBtn.SetEnabled(false)
 		p.injectRemove.SetEnabled(false)
+		setStatus("补丁状态：注入组件校验失败", "对端：—")
 		return
 	}
-	p.injectBtn.SetEnabled(!p.injecting)
-	p.injectRemove.SetEnabled(!p.injecting)
-	p.injectNote.SetText(fmt.Sprintf("文明 VI %s · PID %d · 正在读取注入状态…", g.Kind, g.PID))
+	// Admin notice appears before any attempt: never let the user click
+	// through to a failure they could have been told about up front.
+	elevated := ipc.IsAdmin()
+	if !elevated {
+		p.injectNote.SetText(adminHint)
+	}
+	p.injectBtn.SetEnabled(!p.injecting && elevated)
+	p.injectRemove.SetEnabled(!p.injecting && elevated)
+	if elevated {
+		p.injectNote.SetText(fmt.Sprintf("文明 VI %s · PID %d · 正在读取注入状态…", g.Kind, g.PID))
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 		defer cancel()
 		loaded, serr := inject.Status(ctx, tool, g.PID)
+		snap, snapErr := a.reader.Read(g.PID)
 		a.post(func() {
 			if serr != nil {
 				p.injectNote.SetText(fmt.Sprintf("文明 VI %s · PID %d · 状态未知", g.Kind, g.PID))
@@ -56,7 +108,18 @@ func (a *app) refreshInject() {
 			if loaded {
 				state = "已注入"
 			}
-			p.injectNote.SetText(fmt.Sprintf("文明 VI %s · PID %d · %s", g.Kind, g.PID, state))
+			if !elevated {
+				p.injectNote.SetText(fmt.Sprintf("%s  (%s · PID %d · %s)", adminHint, g.Kind, g.PID, state))
+			} else {
+				p.injectNote.SetText(fmt.Sprintf("文明 VI %s · PID %d · %s", g.Kind, g.PID, state))
+			}
+			if snapErr != nil || snap == nil {
+				// No live IPC state yet: keep the old behaviour and say so.
+				setStatus("补丁状态：未找到 DLL 状态（未注入或版本过旧）", "对端：等待注入后读取")
+				return
+			}
+			line, peers := patchStatusText(snap)
+			setStatus(line, peers)
 		})
 	}()
 }
@@ -83,22 +146,47 @@ func (a *app) buildInjectConfig() (inject.Config, error) {
 	return c, nil
 }
 
-func (a *app) doInject() {
+// injectPrecheck runs the shared gates before touching the game: admin rights,
+// the other-track guard, game presence, helper checksums and config validity.
+func (a *app) injectPrecheck() (inject.Game, inject.Tool, error) {
 	p := &a.play
 	if p.injecting {
-		return
+		return inject.Game{}, inject.Tool{}, errors.New("正在处理上一次注入操作")
+	}
+	if !ipc.IsAdmin() {
+		return inject.Game{}, inject.Tool{}, errors.New(adminHint)
+	}
+	if blocked, reason := a.guardCheck(routeB); blocked {
+		return inject.Game{}, inject.Tool{}, errors.New(reason)
 	}
 	g, err := inject.FindGame()
 	if err != nil {
-		a.say(err.Error())
-		return
+		return g, inject.Tool{}, err
 	}
 	tool, err := a.injectTool()
 	if err == nil {
-		err = tool.Check()
+		err = tool.VerifyChecksums()
 	}
 	if err != nil {
+		return g, tool, err
+	}
+	if _, err := a.buildInjectConfig(); err != nil {
+		return g, tool, err
+	}
+	return g, tool, nil
+}
+
+func (a *app) doInject() {
+	p := &a.play
+	if !ipc.IsAdmin() {
+		a.say(adminHint)
+		p.injectNote.SetText(adminHint)
+		return
+	}
+	g, tool, err := a.injectPrecheck()
+	if err != nil {
 		a.say(err.Error())
+		a.refreshInject()
 		return
 	}
 	cfg, err := a.buildInjectConfig()
@@ -136,6 +224,10 @@ func (a *app) doRemove() {
 	if p.injecting {
 		return
 	}
+	if !ipc.IsAdmin() {
+		a.say(adminHint)
+		return
+	}
 	g, err := inject.FindGame()
 	if err != nil {
 		a.say(err.Error())
@@ -143,7 +235,7 @@ func (a *app) doRemove() {
 	}
 	tool, err := a.injectTool()
 	if err == nil {
-		err = tool.Check()
+		err = tool.VerifyChecksums()
 	}
 	if err != nil {
 		a.say(err.Error())

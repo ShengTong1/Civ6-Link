@@ -3,11 +3,13 @@ package ui
 import (
 	"civlink/core/inject"
 	"civlink/core/ipc"
-	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -20,57 +22,22 @@ const (
 )
 
 // routeState is what the mutex guard samples before starting a route. Every
-// field is injected in tests, and a live sample reads the real process list
-// and the game's read-only IPC state in production.
+// field is produced by a live probe in production and injected in tests.
 type routeState struct {
 	EasyTierRunning bool // easytier-core.exe (CL2 engine) running
-	WintunInstalled bool // Wintun driver / CivLink2 adapter present
-	Injected        bool // hookdll64.dll loaded in the game (ipc snapshot or injector status)
-	InjectedKnown   bool // false when the game is not running and nothing can be loaded
+	WintunInstalled bool // Wintun driver present / CivLink2 adapter still around
+	Injected        bool // hookdll64.dll loaded in the game process
 }
 
-// InjectionLoaded reports whether hookdll64.dll is currently loaded. It
-// returns known=false when there is no game process to ask.
-func (a *app) injectionLoaded() (loaded, known bool) {
-	pid, err := ipc.GamePID()
-	if err != nil || pid == 0 {
-		return false, false
-	}
-	if snap, err := a.reader.Read(pid); err == nil && snap.PID == pid && snap.Alive {
-		// A DLL that is ready/unloading is still loaded in the process.
-		return snap.DllState == ipc.DllReady || snap.DllState == ipc.DllHostActive ||
-			snap.DllState == ipc.DllClientActive || snap.DllState == ipc.DllUnloading, true
-	}
-	tool, err := a.injectTool()
-	if err != nil || tool.VerifyChecksums() != nil {
-		return false, true // state source absent; cannot be loaded
-	}
-	loaded, err = inject.Status(a.ctx, tool, pid)
-	if err != nil {
-		return false, true
-	}
-	return loaded, true
-}
-
-// sampleRouteState reads the real machine state for the mutex guard.
-func (a *app) sampleRouteState() routeState {
-	s := routeState{EasyTierRunning: processRunning("easytier-core.exe"), WintunInstalled: wintunInstalled()}
-	s.Injected, s.InjectedKnown = a.injectionLoaded()
-	return s
-}
-
-// routeBlock decides whether starting the target route is allowed. It
-// returns a user-facing reason when the other route still holds the game's
-// network stack. A warning ("粗") is returned when blocking state exists but
-// cannot be fully confirmed; the caller then asks the user to confirm.
-func routeBlock(target string, s routeState) (block bool, reason string) {
-	if target == routeA {
+// routeBlock decides whether starting the target route is allowed. It returns
+// a user-facing reason naming exactly what must stop first.
+func routeBlock(target string, s routeState) (bool, string) {
+	switch target {
+	case routeA:
 		if s.Injected {
 			return true, "路线 B（injciv6 注入）仍在游戏中运行：hookdll64.dll 尚未卸载。请先在「开始联机」点「移除注入」，确认显示未注入后再连接路线 A。"
 		}
-		return false, ""
-	}
-	if target == routeB {
+	case routeB:
 		var parts []string
 		if s.EasyTierRunning {
 			parts = append(parts, "EasyTier 进程（easytier-core.exe）仍在运行")
@@ -81,34 +48,76 @@ func routeBlock(target string, s routeState) (block bool, reason string) {
 		if len(parts) > 0 {
 			return true, "路线 A（CL2 / EasyTier）仍在运行：" + strings.Join(parts, "，") + "。请先断开组网并等待网卡卸载，再启动路线 B。"
 		}
-		return false, ""
+	default:
+		return true, "未知联机路线"
 	}
-	return true, "未知联机路线"
+	return false, ""
 }
 
-var errRouteBlocked = errors.New("另一条主轨仍在运行")
+// routeBlock stays a pure function so it can be unit-tested on a clean machine.
+// Live sampling is the only impure part.
 
-// guardRoute is called before starting a main track. It refuses to start when
-// the other track is still running and explains exactly what must stop first.
+// injectionLoaded reports whether hookdll64.dll is currently loaded in the
+// game process. known=false means there is no game process to ask.
+func (a *app) injectionLoaded() (loaded, known bool) {
+	pid, err := ipc.GamePID()
+	if err != nil || pid == 0 {
+		return false, false
+	}
+	if snap, err := a.reader.Read(pid); err == nil && snap.PID == pid && snap.Alive {
+		switch snap.DllState {
+		case ipc.DllReady, ipc.DllHostActive, ipc.DllClientActive, ipc.DllUnloading:
+			return true, true
+		}
+		return false, true
+	}
+	tool, err := a.injectTool()
+	if err != nil || tool.VerifyChecksums() != nil {
+		return false, true
+	}
+	loaded, err = inject.Status(a.ctx, tool, pid)
+	if err != nil {
+		return false, true
+	}
+	return loaded, true
+}
+
+// sampleRouteState reads the real machine state for the guard.
+func (a *app) sampleRouteState() routeState {
+	s := routeState{EasyTierRunning: processRunning("easytier-core.exe"), WintunInstalled: wintunInstalled()}
+	s.Injected, _ = a.injectionLoaded()
+	return s
+}
+
+// guardRoute is called before a main track starts. It refuses when the other
+// track is still running and explains what must stop first. Tests replace
+// a.sample so no process is touched.
 func (a *app) guardRoute(target string) bool {
-	block, reason := routeBlock(target, a.sampleRouteState())
-	if !block {
-		return true
+	blocked, reason := a.guardCheck(target)
+	if blocked {
+		a.say(reason)
+		return false
 	}
-	a.say(reason)
-	if a.mw != nil {
-		_ = a.mw.Synchronize(func() {}) // keep any dialog on the UI thread
-	}
-	return false
+	return true
 }
 
-// confirmation is the dialog hook used by the UI; tests replace it so no
-// window is ever created.
-var confirmDialog = func(owner *walkMainWindow, title, text string) bool { return true }
+// guardCheck returns the guard decision without speaking, so callers can
+// combine the reason into their own error message.
+func (a *app) guardCheck(target string) (bool, string) {
+	sample := a.sample
+	if sample == nil {
+		sample = a.sampleRouteState
+	}
+	return routeBlock(target, sample())
+}
 
-// routeChoice is the persisted "which track am I using" preference, stored in
-// %LOCALAPPDATA%\CivLink\route.txt. The file holds only "A" or "B".
+// routePrefPath returns %LOCALAPPDATA%\CivLink\route.txt. Tests override it.
+var routePrefPathVar string
+
 func routePrefPath() string {
+	if routePrefPathVar != "" {
+		return routePrefPathVar
+	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		base = os.TempDir()
@@ -118,18 +127,14 @@ func routePrefPath() string {
 
 func readRoutePref() string {
 	b, err := os.ReadFile(routePrefPath())
-	if err != nil {
-		return routeA
-	}
-	switch strings.TrimSpace(string(b)) {
-	case routeB:
+	if err == nil && strings.TrimSpace(string(b)) == routeB {
 		return routeB
 	}
 	return routeA
 }
 
 func writeRoutePref(choice string) error {
-	if choice != routeA && choice != routeB {
+	if choice != routeB {
 		choice = routeA
 	}
 	path := routePrefPath()
@@ -147,42 +152,35 @@ func writeRoutePref(choice string) error {
 	return nil
 }
 
-// Process and driver probes. They are small wrappers so the guard itself stays
-// a pure function and can be unit-tested without touching the machine.
-type registryProbe interface {
-	Exists(path string) bool
-}
-
+// processRunning checks the process list for an image name (case-insensitive).
 func processRunning(image string) bool {
-	h, err := windowsCreateToolhelp()
+	h, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return false
 	}
-	defer windowsClose(h)
-	for {
-		name, pid, ok := windowsNextProcess(h)
-		if !ok {
-			break
-		}
-		if pid != 0 && strings.EqualFold(name, image) {
+	defer windows.CloseHandle(h)
+	var ent windows.ProcessEntry32
+	ent.Size = uint32(unsafe.Sizeof(ent))
+	for err = windows.Process32First(h, &ent); err == nil; err = windows.Process32Next(h, &ent) {
+		if strings.EqualFold(windows.UTF16ToString(ent.ExeFile[:]), image) {
 			return true
 		}
 	}
 	return false
 }
 
-// wintunInstalled reports whether the CivLink2 adapter or the Wintun service
-// still exists. Absence of the registry key is the normal "not loaded" case.
+// wintunInstalled reports whether a Wintun service is installed and not
+// disabled. A missing key is the normal "no driver loaded" case.
 func wintunInstalled() bool {
-	const key = `SYSTEM\CurrentControlSet\Services\Wintun`
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, key, registry.QUERY_VALUE)
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\Wintun`, registry.QUERY_VALUE)
 	if err != nil {
 		return false
 	}
 	defer k.Close()
-	// A present service only matters when it is running.
-	if st, _, _ := k.GetIntegerValue("Start"); st == 4 { // disabled
+	if st, _, err := k.GetIntegerValue("Start"); err == nil && st == 4 {
 		return false
 	}
 	return true
 }
+
+var _ = fmt.Sprintf
