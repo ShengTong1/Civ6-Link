@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 	"unsafe"
@@ -58,7 +59,14 @@ var (
 	procGetNamedPipeClientProcessId = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetNamedPipeClientProcessId")
 	procDisconnectNamedPipe         = windows.NewLazySystemDLL("kernel32.dll").NewProc("DisconnectNamedPipe")
 	procPeekNamedPipe               = windows.NewLazySystemDLL("kernel32.dll").NewProc("PeekNamedPipe")
+	procCancelSynchronousIo         = windows.NewLazySystemDLL("kernel32.dll").NewProc("CancelSynchronousIo")
 )
+
+func cancelSynchronousIo(thread windows.Handle) {
+	if thread != 0 {
+		_, _, _ = procCancelSynchronousIo.Call(uintptr(thread))
+	}
+}
 
 func getNamedPipeClientProcessID(pipe windows.Handle) (uint32, error) {
 	var pid uint32
@@ -106,6 +114,9 @@ type LocalTransport struct {
 	mu     sync.Mutex
 	stats  ICRLStats
 	closed bool
+	// acceptThread is the thread handle blocked in ConnectNamedPipe, used by
+	// Close to cancel the synchronous wait.
+	acceptThread windows.Handle
 	// done is closed when the accept/serve goroutine exits (handshake failure,
 	// client disconnect or Close) so WaitReady returns promptly.
 	done chan struct{}
@@ -253,9 +264,12 @@ func (t *LocalTransport) Close() error {
 	t.closed = true
 	t.mu.Unlock()
 	t.cancel()
-	// Closing the handle unblocks a pending blocking ConnectNamedPipe or
-	// ReadFile in the run goroutine. The handle value is never mutated, so
-	// concurrent readers see a stable value; a closed handle simply errors.
+	// Cancel a blocking ConnectNamedPipe/ReadFile on the accept thread, then
+	// close the handle to release the pipe.
+	t.mu.Lock()
+	thread := t.acceptThread
+	t.mu.Unlock()
+	cancelSynchronousIo(thread)
 	_ = disconnectNamedPipe(t.handle)
 	_ = windows.CloseHandle(t.handle)
 	t.wg.Wait()
@@ -282,9 +296,25 @@ func (t *LocalTransport) run() {
 }
 
 // accept waits for the DLL client to connect and validates its PID. The pipe is
-// opened for synchronous I/O; Close closes the handle to unblock this wait.
+// synchronous; Close cancels the blocking wait with CancelSynchronousIo on the
+// accept thread (pinned with LockOSThread and opened by thread ID).
 func (t *LocalTransport) accept() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	h := t.handle
+	tid := windows.GetCurrentThreadId()
+	thread, terr := windows.OpenThread(windows.THREAD_TERMINATE|windows.THREAD_SUSPEND_RESUME, false, tid)
+	if terr == nil {
+		t.mu.Lock()
+		t.acceptThread = thread
+		t.mu.Unlock()
+		defer func() {
+			t.mu.Lock()
+			t.acceptThread = 0
+			t.mu.Unlock()
+			windows.CloseHandle(thread)
+		}()
+	}
 	err := windows.ConnectNamedPipe(h, nil)
 	switch {
 	case err == nil:
