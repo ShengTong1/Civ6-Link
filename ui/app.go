@@ -71,21 +71,25 @@ func (a *app) restoreRoute() {
 }
 
 // setRoute persists the chosen main track and updates the visible state.
-func (a *app) setRoute(choice string) {
+func (a *app) setRoute(choice string) bool {
 	if choice != routeA && choice != routeB {
 		choice = routeA
+	}
+	if choice == routeA && !a.stopBridgeInjection() {
+		a.restoreRoute()
+		return false
 	}
 	a.route = choice
 	if err := writeRoutePref(choice); err != nil {
 		a.say("无法保存联机路线选择：" + err.Error())
 	}
 	a.restoreRoute()
+	return true
 }
 
 // requestRouteA starts the CL2 track: it needs the other track stopped.
 func (a *app) startRouteA() {
-	a.setRoute(routeA)
-	if !a.guardRoute(routeA) {
+	if !a.setRoute(routeA) || !a.guardRoute(routeA) {
 		return
 	}
 	a.tabs.SetCurrentIndex(tabWAN)
@@ -188,6 +192,10 @@ func Run(demo, smoke bool) error {
 	defer a.lan.ticket.Reset()
 	defer a.stopLAN()
 	a.ready = true
+	if !smoke {
+		a.play.bridgeToggle.SetChecked(readBridgePref(bridgePrefPath()))
+	}
+	a.updateBridgeControls()
 	a.restoreRoute()
 	a.updatePlay()
 	a.loadLAN()
@@ -223,7 +231,15 @@ func Run(demo, smoke bool) error {
 			}
 		}
 	}()
-	a.mw.Closing().Attach(func(_ *bool, _ walk.CloseReason) { cancel(); a.stopLAN(); a.responder.Stop() })
+	a.mw.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
+		if (a.bridgeEnabled() || a.play.bridgeSession != nil) && !a.stopBridgeInjection() {
+			*canceled = true
+			return
+		}
+		cancel()
+		a.stopLAN()
+		a.responder.Stop()
+	})
 	a.mw.Run()
 	return nil
 }

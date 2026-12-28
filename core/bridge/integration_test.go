@@ -123,8 +123,43 @@ func TestGuestBridgeOccupiedPortFailsCleanly(t *testing.T) {
 		_ = b.Close()
 		t.Fatal("expected Start to fail on occupied data port")
 	}
+	defer b.Close()
 	// After failed Start, data port must still be exclusively owned by our occupied socket:
 	if occupied.LocalAddr() == nil {
 		t.Fatal("occupied socket closed")
+	}
+}
+
+func TestGuestBridgeDiscoveryBindFailureCanClose(t *testing.T) {
+	data, disc, err := bridge.ProbeGuestPorts(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := net.IPv4(127, 0, 0, 1)
+	busy, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: int(disc) + 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+
+	cfg := bridge.DefaultBridgeConfig(bridge.RoleClient)
+	cfg.Room = 1
+	cfg.RelayAddr = "127.0.0.1:9"
+	cfg.WANBind = "127.0.0.1:0"
+	cfg.DataPort, cfg.DiscPortBase = data, disc
+	b, err := bridge.NewBridge(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Start(); err == nil {
+		t.Fatal("expected Start to fail on occupied discovery port")
+	}
+	for _, port := range []uint16{data, disc} {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: int(port)})
+		if err != nil {
+			t.Fatalf("port %d left bound after failed Start: %v", port, err)
+		}
+		c.Close()
 	}
 }

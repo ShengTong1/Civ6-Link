@@ -2,7 +2,7 @@
 
 > 分支：`feat/m2-injciv6-bridge`　基线：`feat/m0-m1-dual-track`（`3e71509`，其父为 `main` / tag `v2.0.3-baseline`）
 > 注：`main` 的首次提交 `f413794`（`v2.0.3-baseline`）单独检出时 `ui/route.go` 引用了尚未入库的 M0 辅助符号导致 `go build ./...` 失败；`3e71509` 已补齐该文件，故本分支叠在 `3e71509` 之上，与 M0 分支合并为纯 fast-forward（仅新增 18 个文件，不改任何 M0/M1 文件）。
-> 发现端口补丁位于 `feat/m2-bridge-discovery-patch`，覆盖 `native/injciv6/`、Bridge 配置和本地仿真。通过客机 DLL 配置启用，UI 接入留待后续。
+> 发现端口补丁位于 `feat/m2-bridge-discovery-patch`，覆盖 `native/injciv6/`、Bridge 配置和本地仿真。客机 DLL 通过配置启用该补丁，桌面端的操作见第 4 节。
 
 ## 1. 架构与数据流
 
@@ -64,9 +64,14 @@
 
 ### 可选开关与回滚
 
-- Bridge 是独立新包，未被任何现有启动路径调用；默认关闭、完全不改变 B 线原直连（`enable_p2p=true`、直连房主地址）或 A 线行为。
-- 未来接入 UI 时只需把「B 线经 Bridge（云端中继/辅助打洞）」做成独立开关：开启时写入 `GuestBridgeDLLConfig`/`HostBridgeDLLConfig` 并启动 `bridge.Bridge`；关闭时停掉 Bridge 并恢复原 `inject.DefaultConfig()`。回滚即关闭该开关。
-- 方案 2（CL2 虚拟网内叠加广播补全）快捷配置也已提供为纯函数 `bridge.VLANBroadcastOverlayDLLConfig(hostIP)`：`mode="vlan_broadcast"`、`enable_p2p=false`、`host_address=""`（或 `CL2HubIP = "10.216.73.1"`）。为避免与 M0/M1 正在修改的 `ui/inject.go`、`core/inject` 冲突，本分支刻意**只放常量/构造函数，不改 UI 或 inject 包**。
+1. 在「开始联机」的路线 B 注入区勾选「经云端 Bridge 中继/辅助打洞（实验性）」。首次默认关闭。应用将开关保存在 `%LOCALAPPDATA%\CivLink\bridge.txt`。关闭时继续使用原直连配置，房主地址和 `enable_p2p=true` 按原流程写入。
+2. 房主选择「房主」，点击「生成邀请」和「复制邀请」，将 `CLB1-` 开头的完整邀请私发给可信好友。客机选择「客机」并粘贴这条邀请。邀请包含随机房间号和中继注册/打洞令牌。输入框遮蔽邀请，窗口关闭后需重新生成或粘贴。邀请不会写入设置、DLL 配置或诊断报告。
+3. 双方使用包含已校验注入组件的发行构建并以管理员身份运行 CivLink，启动游戏并停在主菜单，再点「注入游戏」。如已启用普通注入，先点「移除注入」。Bridge 先使用 `43.155.178.217:34800/UDP` 注册，并通过 `stun.l.google.com:19302/UDP` 尝试获取映射地址。注册超时或本机端口被占用时界面会显示错误。注册成功后写入对应 DLL 预设并启动注入。
+4. 结束时点「移除注入」、取消勾选、切到路线 A 或正常关闭 CivLink。应用先关闭 Bridge，再卸载 DLL，最后按原字节还原写入前的 `injciv6-config.json`。如果原本没有该文件，则清理本次创建的配置。清理报错时可用「移除注入」重试。要恢复直连，取消勾选后按原方式重新注入。正常退出会停止当前会话并保留开关偏好。
+
+测试仅覆盖离线单测、桌面冒烟和本地回环仿真。跨公网使用、云端实测、正式 Zig 打包和实际文明 VI 进程验证待做。原配置副本存于内存，强制结束应用时无法自动还原。
+
+方案 2（CL2 虚拟网内叠加广播补全）的 `bridge.VLANBroadcastOverlayDLLConfig(hostIP)` 仍可构造 `mode="vlan_broadcast"` 的快捷配置。桌面 Bridge 开关使用方案 1。
 
 ## 5. 本地验证命令
 
@@ -77,7 +82,7 @@ $env:PATH = 'D:\CivLink\CivLink-work\tools\go\bin;' + $env:PATH
 $env:GOFLAGS = '-mod=vendor'; $env:GOPROXY = 'off'
 go vet ./...
 go build ./...
-go test ./... -count=1
+go test ./... -count=1 -timeout 240s
 go test ./... -short -count=1
 go run ./cmd/bridgelab -mode both -rounds 3
 go run ./cmd/bridgelab -mode both -rounds 3 -local-relay-port 34800  # 仅绑本机 127.0.0.1:34800

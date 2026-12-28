@@ -23,16 +23,22 @@ const (
 )
 
 type playPanel struct {
-	input        *walk.LineEdit
-	instructions *walk.TextEdit
-	copy, join   *walk.PushButton
-	injectRole   *walk.ComboBox
-	injectHost   *walk.LineEdit
-	injectPatch  *walk.CheckBox
-	injectBtn    *walk.PushButton
-	injectRemove *walk.PushButton
-	injectNote   *walk.Label
-	injecting    bool
+	input          *walk.LineEdit
+	instructions   *walk.TextEdit
+	copy, join     *walk.PushButton
+	injectRole     *walk.ComboBox
+	injectHost     *walk.LineEdit
+	injectPatch    *walk.CheckBox
+	injectBtn      *walk.PushButton
+	injectRemove   *walk.PushButton
+	injectNote     *walk.Label
+	injecting      bool
+	bridgeToggle   *walk.CheckBox
+	bridgeInvite   *walk.LineEdit
+	bridgeGenerate *walk.PushButton
+	bridgeCopy     *walk.PushButton
+	bridgeNote     *walk.Label
+	bridgeSession  *bridgeInjection
 	// Live patch status from the read-only core/ipc snapshot.
 	injectStatus *walk.Label
 	injectPeers  *walk.Label
@@ -87,7 +93,7 @@ func (a *app) updateHome() {
 
 func (a *app) playPage() TabPage {
 	p := &a.play
-	return page("开始联机",
+	content := page("开始联机",
 		heading("两条并列主轨：选择一条开始"),
 		note("路线 A 免注入，用虚拟局域网直进游戏原生局域网；路线 B 用 injciv6 注入，走进程内覆盖网。两条主轨互斥，切换前必须先停掉另一条。"),
 		bar(RadioButton{AssignTo: &p.routeA, Text: "路线 A  ·  CL2 / EasyTier（免注入，虚拟局域网）", OnClicked: func() { a.setRoute(routeA) }},
@@ -112,12 +118,17 @@ func (a *app) playPage() TabPage {
 			HSpacer{}, action("测试局域网", func() { a.tabs.SetCurrentIndex(tabLAN) })),
 		readBox(&p.instructions, 116),
 		note("仅打开文明 VI 的 Steam 链接。请核对邀请来源，加入码和大厅链接不会写入诊断报告。"),
-		heading("公网直连（injciv6 v0.4.1 注入）"),
+		heading("路线 B · injciv6 注入"),
 		note("以管理员身份运行 CivLink，先启动游戏并停留在主菜单，再注入网络组件。房主也需注入才能使用覆盖网与引擎补丁。"),
 		bar(Label{Text: "身份"},
-			ComboBox{AssignTo: &p.injectRole, Model: []string{"客机", "房主"}, MinSize: Size{Width: 96}},
+			ComboBox{AssignTo: &p.injectRole, Model: []string{"客机", "房主"}, MinSize: Size{Width: 96}, OnCurrentIndexChanged: a.changeBridgeRole},
 			Label{Text: "房主地址"},
 			LineEdit{AssignTo: &p.injectHost, StretchFactor: 1, MaxLength: 255, CueBanner: "房主的 IP 或域名（房主可留空）"}),
+		CheckBox{AssignTo: &p.bridgeToggle, Text: "经云端 Bridge 中继/辅助打洞（实验性）", OnClicked: a.toggleBridge},
+		bar(LineEdit{AssignTo: &p.bridgeInvite, StretchFactor: 1, MaxLength: 64, PasswordMode: true, CueBanner: "客机粘贴 Bridge 邀请"},
+			PushButton{AssignTo: &p.bridgeGenerate, Text: "生成邀请", OnClicked: a.generateBridgeInvite},
+			PushButton{AssignTo: &p.bridgeCopy, Text: "复制邀请", OnClicked: a.copyBridgeInvite}),
+		Label{AssignTo: &p.bridgeNote, TextColor: dim, Text: "Bridge：未启动"},
 		bar(CheckBox{AssignTo: &p.injectPatch, Text: "引擎内存补丁", Checked: true}, HSpacer{},
 			PushButton{AssignTo: &p.injectBtn, Text: "注入游戏", MinSize: Size{Height: 31}, OnClicked: a.doInject},
 			PushButton{AssignTo: &p.injectRemove, Text: "移除注入", MinSize: Size{Height: 31}, OnClicked: a.doRemove},
@@ -125,6 +136,9 @@ func (a *app) playPage() TabPage {
 		Label{AssignTo: &p.injectNote, TextColor: teal, Text: "正在检查游戏进程…"},
 		Label{AssignTo: &p.injectStatus, TextColor: dim, Text: "补丁状态：等待注入后读取"},
 		Label{AssignTo: &p.injectPeers, TextColor: dim, Text: "对端：等待注入后读取"})
+	return TabPage{Title: content.Title, Layout: VBox{MarginsZero: true}, Children: []Widget{
+		ScrollView{HorizontalFixed: true, StretchFactor: 1, Layout: content.Layout, Children: content.Children},
+	}}
 }
 
 func (a *app) updatePlay() {

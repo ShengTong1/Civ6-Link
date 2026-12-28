@@ -66,7 +66,7 @@ func (a *app) refreshInject() {
 	if err != nil {
 		p.injectNote.SetText(err.Error())
 		p.injectBtn.SetEnabled(false)
-		p.injectRemove.SetEnabled(false)
+		p.injectRemove.SetEnabled(p.bridgeSession != nil && !p.injecting)
 		setStatus("补丁状态：等待游戏启动后读取", "对端：—")
 		return
 	}
@@ -79,7 +79,7 @@ func (a *app) refreshInject() {
 	if err != nil {
 		p.injectNote.SetText(err.Error())
 		p.injectBtn.SetEnabled(false)
-		p.injectRemove.SetEnabled(false)
+		p.injectRemove.SetEnabled(p.bridgeSession != nil && !p.injecting)
 		setStatus("补丁状态：注入组件校验失败", "对端：—")
 		return
 	}
@@ -89,7 +89,7 @@ func (a *app) refreshInject() {
 	if !elevated {
 		p.injectNote.SetText(adminHint)
 	}
-	p.injectBtn.SetEnabled(!p.injecting && elevated)
+	p.injectBtn.SetEnabled(!p.injecting && p.bridgeSession == nil && elevated)
 	p.injectRemove.SetEnabled(!p.injecting && elevated)
 	if elevated {
 		p.injectNote.SetText(fmt.Sprintf("文明 VI %s · PID %d · 正在读取注入状态…", g.Kind, g.PID))
@@ -126,20 +126,23 @@ func (a *app) refreshInject() {
 
 func (a *app) buildInjectConfig() (inject.Config, error) {
 	p := &a.play
+	patch := p.injectPatch == nil || p.injectPatch.Checked()
+	return directInjectConfig(p.injectRole.CurrentIndex() == 1, p.injectHost.Text(), patch)
+}
+
+func directInjectConfig(host bool, address string, patch bool) (inject.Config, error) {
 	c := inject.DefaultConfig()
-	if p.injectRole.CurrentIndex() == 1 {
+	if host {
 		c.Role = "host"
 		c.HostAddress = ""
 	} else {
 		c.Role = "client"
-		c.HostAddress = strings.TrimSpace(p.injectHost.Text())
+		c.HostAddress = strings.TrimSpace(address)
 		if c.HostAddress == "" {
 			return c, fmt.Errorf("作为客机请填写房主地址")
 		}
 	}
-	if p.injectPatch != nil {
-		c.EnableEnginePatch = p.injectPatch.Checked()
-	}
+	c.EnableEnginePatch = patch
 	if err := c.Validate(); err != nil {
 		return c, err
 	}
@@ -152,6 +155,9 @@ func (a *app) injectPrecheck() (inject.Game, inject.Tool, error) {
 	p := &a.play
 	if p.injecting {
 		return inject.Game{}, inject.Tool{}, errors.New("正在处理上一次注入操作")
+	}
+	if p.bridgeSession != nil {
+		return inject.Game{}, inject.Tool{}, errors.New("已有 Bridge 会话，请先移除注入")
 	}
 	if !ipc.IsAdmin() {
 		return inject.Game{}, inject.Tool{}, errors.New(adminHint)
@@ -170,8 +176,10 @@ func (a *app) injectPrecheck() (inject.Game, inject.Tool, error) {
 	if err != nil {
 		return g, tool, err
 	}
-	if _, err := a.buildInjectConfig(); err != nil {
-		return g, tool, err
+	if !a.bridgeEnabled() {
+		if _, err := a.buildInjectConfig(); err != nil {
+			return g, tool, err
+		}
 	}
 	return g, tool, nil
 }
@@ -187,6 +195,10 @@ func (a *app) doInject() {
 	if err != nil {
 		a.say(err.Error())
 		a.refreshInject()
+		return
+	}
+	if a.bridgeEnabled() {
+		a.doBridgeInject(g, tool)
 		return
 	}
 	cfg, err := a.buildInjectConfig()
@@ -222,6 +234,10 @@ func (a *app) doInject() {
 func (a *app) doRemove() {
 	p := &a.play
 	if p.injecting {
+		return
+	}
+	if p.bridgeSession != nil {
+		a.stopBridgeInjection()
 		return
 	}
 	if !ipc.IsAdmin() {

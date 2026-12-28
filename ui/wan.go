@@ -37,6 +37,9 @@ func (a *app) wanPage() TabPage {
 		note("首次组网需从 GitHub 获取 EasyTier 组件（约 42 MB），创建虚拟网卡需 Windows 授权。"))
 }
 func (a *app) prepareWAN() {
+	if !a.guardRoute(routeA) {
+		return
+	}
 	p := &a.wan
 	p.open.SetEnabled(false)
 	a.say("正在检查组网组件，首次准备可能需要一两分钟…")
@@ -49,6 +52,9 @@ func (a *app) prepareWAN() {
 			p.open.SetEnabled(true)
 			if e != nil {
 				a.say(e.Error())
+				return
+			}
+			if !a.guardRoute(routeA) {
 				return
 			}
 			if a.responder.Running() {
@@ -165,6 +171,13 @@ func RunNetwork(smoke bool) error {
 		room, e := wan.Parse(code.Text(), time.Now())
 		if e != nil {
 			show(e.Error())
+			return
+		}
+		guard := &app{ctx: ctx}
+		blocked, reason := guard.guardCheck(routeA)
+		guard.reader.Close()
+		if blocked {
+			show(reason)
 			return
 		}
 		seat := seats.CurrentIndex() + 1

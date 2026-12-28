@@ -4,6 +4,7 @@
 package inject
 
 import (
+	"civlink/core/bridge"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -99,6 +100,7 @@ type Config struct {
 	HostPort            uint16 `json:"host_port"`
 	GamePort            uint16 `json:"game_port"`
 	DiscoveryPortBase   uint16 `json:"discovery_port_base"`
+	BridgeDiscoveryBase uint16 `json:"bridge_discovery_base,omitempty"`
 	EnableP2P           bool   `json:"enable_p2p"`
 	EnableEnginePatch   bool   `json:"enable_engine_patch"`
 	VlanBroadcastFanout bool   `json:"vlan_broadcast_fanout"`
@@ -138,6 +140,14 @@ func (c Config) Validate() error {
 	if c.HostPort == 0 || c.GamePort == 0 || c.DiscoveryPortBase == 0 || c.DiscoveryPortBase > 65535-99 {
 		return errors.New("端口配置超出范围")
 	}
+	if c.BridgeDiscoveryBase != 0 {
+		if c.Role != bridge.RoleClient {
+			return errors.New("Bridge 发现端口仅用于客机")
+		}
+		if err := bridge.ValidateGuestBridgePorts(c.HostPort, c.BridgeDiscoveryBase); err != nil {
+			return err
+		}
+	}
 	if c.LogLevel < 0 || c.LogLevel > 3 {
 		return errors.New("日志级别应为 0 到 3")
 	}
@@ -166,7 +176,11 @@ func WriteConfig(path string, c Config) error {
 	if err != nil {
 		return err
 	}
-	b = append(b, '\n')
+	return WriteConfigBytes(path, append(b, '\n'))
+}
+
+// WriteConfigBytes atomically restores a previously saved config verbatim.
+func WriteConfigBytes(path string, b []byte) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0600); err != nil {
 		return err
