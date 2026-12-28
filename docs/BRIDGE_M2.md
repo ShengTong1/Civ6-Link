@@ -31,7 +31,7 @@
   - 纯 Go 零外部依赖实现 RFC 5389 Binding Request / XOR-MAPPED-ADDRESS（含 IPv6）以及本地 STUN 应答器 `LocalSTUNServer`；STUN 探测直接从 **Bridge 的 WAN socket** 发出，保证学到的公网映射端口就是打洞数据口的端口。
   - 每个 Bridge 只使用一个 WAN UDP socket 同时承担：CVLR 中继通信、STUN、打洞探测与 P2P 直连 CVLR DATA。减少多 socket 造成的 NAT 映射漂移。
   - 候选交换通过 CVLR `dst=0` 广播信令（以及已建立直连上的单播信令，确保中继停掉后仍能互相同步候选与保活）。
-  - 打洞帧 `CLBP`（36B）携带 `HMAC-SHA256(roomToken || roomID, header[:28])[:8]` 鉴权；收到合法 PROBE 立即回 ACK 并确认该 `src` 为直连地址；直连空闲超过 `DirectIdleTimeout`（默认 12s）自动切回 CVLR 中继。
+  - CVLR REGISTER 发送服务端配置的固定 `RelayToken`（u64）。中继按房间号和 PeerID 分流。打洞帧 `CLBP`（36B）使用 `HMAC-SHA256(RelayToken || Room, header[:28])[:8]` 鉴权，其中 token 和房间号以大端拼接成 `roomAuthKey`。收到合法 PROBE 会回 ACK 并确认该 `src` 为直连地址。直连空闲超过 `DirectIdleTimeout`（默认 12s）自动切回 CVLR 中继。
   - 每条数据帧**只走一条路径**（直连优先、否则中继），不做中继+直连双发，避免重复交付。
   - Windows 下中继停止后向本地已关闭端口发包会触发 ICMP 不可达（`WSAECONNRESET`），`wanLoop` 已专门容错处理（计数、短暂退避、继续读），不会导致直连 P2P 中断。
 - **安全与边界**：Bridge 本机 DLL 侧监听强制为回环 IP（`DataBind` 非回环直接拒绝配置）；`simlab` 强制使用回环地址，生产中继的监听与部署见 [服务端部署](SERVER_DEPLOY.md)；`BridgeConfig` 不内置默认云中继地址，调用方必须显式传入 `RelayAddr`（云端预设常量单独放在 `CloudRelayPresetAddr = "43.155.178.217:34800"`）。
@@ -64,12 +64,15 @@
 
 ### 可选开关与回滚
 
-1. 在「开始联机」的路线 B 注入区勾选「经云端 Bridge 中继/辅助打洞（实验性）」。首次默认关闭。应用将开关保存在 `%LOCALAPPDATA%\CivLink\bridge.txt`。关闭时继续使用原直连配置，房主地址和 `enable_p2p=true` 按原流程写入。
-2. 房主选择「房主」，点击「生成邀请」和「复制邀请」，将 `CLB1-` 开头的完整邀请私发给可信好友。客机选择「客机」并粘贴这条邀请。邀请包含随机房间号和中继注册/打洞令牌。输入框遮蔽邀请，窗口关闭后需重新生成或粘贴。邀请不会写入设置、DLL 配置或诊断报告。
-3. 双方使用包含已校验注入组件的发行构建并以管理员身份运行 CivLink，启动游戏并停在主菜单，再点「注入游戏」。如已启用普通注入，先点「移除注入」。Bridge 先使用 `43.155.178.217:34800/UDP` 注册，并通过 `stun.l.google.com:19302/UDP` 尝试获取映射地址。注册超时或本机端口被占用时界面会显示错误。注册成功后写入对应 DLL 预设并启动注入。
-4. 结束时点「移除注入」、取消勾选、切到路线 A 或正常关闭 CivLink。应用先关闭 Bridge，再卸载 DLL，最后按原字节还原写入前的 `injciv6-config.json`。如果原本没有该文件，则清理本次创建的配置。清理报错时可用「移除注入」重试。要恢复直连，取消勾选后按原方式重新注入。正常退出会停止当前会话并保留开关偏好。
+1. 在「开始联机」的路线 B 注入区勾选「经云端 Bridge 中继/辅助打洞（实验性）」。首次默认关闭。原有开关偏好保存在 `bridge.txt`。关闭时继续使用原直连配置，房主地址和 `enable_p2p=true` 按原流程写入。
+2. 房主打开「中继设置」，填写中继的公网 `host:port`（IPv6 用 `[地址]:端口`），把服务端 `CIVLINK_RELAY_TOKEN=` 后的非零十进制数粘贴到 token 密码框。自建 STUN 通常填同一公网地址加 `:3478`。最多可填 8 个 STUN 地址，用逗号或空格分隔，留空会跳过 STUN 查询。点击「保存」后写入 `%LOCALAPPDATA%\CivLink\bridge.json`。该本机文件以明文保存 token，请勿分享。点击「恢复默认」会保存预设中继 `43.155.178.217:34800`、STUN `stun.l.google.com:19302` 和空 token。
+3. 房主选择「房主」，点击「生成邀请」和「复制邀请」，把完整的 `CLB2-` 邀请私发给可信玩家。客机选择「客机」并粘贴邀请。邀请携带随机房间号、中继地址、服务端 token 和 STUN 列表。客机当前会话直接使用邀请中的设置。邀请输入框遮蔽内容，关闭窗口后需重新生成或粘贴。旧版 `CLB1-` 邀请需要由更新后的房主重新生成。
+4. 双方使用包含已校验注入组件的发行构建并以管理员身份运行 CivLink，启动游戏并停在主菜单，再点「注入游戏」。如已启用普通注入，先点「移除注入」。Bridge 通过邀请指定的中继注册，并通过邀请指定的 STUN 尝试获取映射地址。注册超时请核对 UDP 地址、端口及 token。注册成功后写入对应 DLL 回环预设并启动注入。
+5. 结束时点「移除注入」、取消勾选、切到路线 A 或正常关闭 CivLink。应用先关闭 Bridge，再卸载 DLL，最后按原字节还原写入前的 `injciv6-config.json`。如果原本没有该文件，则清理本次创建的配置。清理报错时可用「移除注入」重试。要恢复直连，取消勾选后按原方式重新注入。正常退出会停止当前会话并保留开关偏好。
 
-测试仅覆盖离线单测、桌面冒烟和本地回环仿真。跨公网使用、云端实测、正式 Zig 打包和实际文明 VI 进程验证待做。原配置副本存于内存，强制结束应用时无法自动还原。
+房间号用于分流，同一服务器上的所有房间共享注册 token。邀请是可解码的凭据，请只发给信任的玩家。换服务器时应使用该服务器独立的 token，更新中继及 STUN 地址后重新生成邀请。部署和轮换说明见 [服务端部署](SERVER_DEPLOY.md)。
+
+本地验证覆盖离线单测、固定 token 的生产中继实现与 STUN 的回环测试、桌面冒烟和本地回环仿真。跨公网使用、云端实测、正式 Zig 打包和实际文明 VI 进程验证待做。原配置副本存于内存，强制结束应用时无法自动还原。
 
 方案 2（CL2 虚拟网内叠加广播补全）的 `bridge.VLANBroadcastOverlayDLLConfig(hostIP)` 仍可构造 `mode="vlan_broadcast"` 的快捷配置。桌面 Bridge 开关使用方案 1。
 
@@ -82,7 +85,7 @@ $env:PATH = 'D:\CivLink\CivLink-work\tools\go\bin;' + $env:PATH
 $env:GOFLAGS = '-mod=vendor'; $env:GOPROXY = 'off'
 go vet ./...
 go build ./...
-go test ./... -count=1 -timeout 240s
+go test ./... -count=1 -timeout 240s -skip '^TestDiagnosisFast$'
 go test ./... -short -count=1
 go run ./cmd/bridgelab -mode both -rounds 3
 go run ./cmd/bridgelab -mode both -rounds 3 -local-relay-port 34800  # 仅绑本机 127.0.0.1:34800

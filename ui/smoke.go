@@ -15,12 +15,12 @@ func (a *app) smoke() error {
 		}
 	}
 	p := &a.play
-	if p.bridgeToggle == nil || p.bridgeToggle.Checked() || p.bridgeInvite.Enabled() || !p.injectHost.Enabled() {
+	if p.bridgeToggle == nil || p.bridgeToggle.Checked() || !p.bridgeSettings.Enabled() || p.bridgeInvite.Enabled() || !p.injectHost.Enabled() {
 		return fmt.Errorf("Bridge 控件默认状态错误")
 	}
 	p.bridgeToggle.SetChecked(true)
 	p.injectRole.SetCurrentIndex(1)
-	a.generateBridgeInvite()
+	a.showNewBridgeInvite(bridgeSettings{RelayAddr: "127.0.0.1:34800", RelayToken: 1})
 	if _, err := parseBridgeInvite(p.bridgeInvite.Text()); err != nil || !p.bridgeCopy.Enabled() || p.injectHost.Enabled() {
 		return fmt.Errorf("Bridge 房主邀请控件状态错误")
 	}

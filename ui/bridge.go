@@ -4,9 +4,6 @@ import (
 	"civlink/core/bridge"
 	"civlink/core/inject"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -18,53 +15,13 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const bridgeInvitePrefix = "CLB1-"
-
-type bridgeInvite struct {
-	room  uint32
-	token uint64
-}
-
-func newBridgeInvite() (bridgeInvite, error) {
-	for {
-		var b [12]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			return bridgeInvite{}, err
-		}
-		i := bridgeInvite{binary.BigEndian.Uint32(b[:4]), binary.BigEndian.Uint64(b[4:])}
-		if i.room != 0 && i.token != 0 {
-			return i, nil
-		}
-	}
-}
-
-func (i bridgeInvite) code() string {
-	var b [12]byte
-	binary.BigEndian.PutUint32(b[:4], i.room)
-	binary.BigEndian.PutUint64(b[4:], i.token)
-	return bridgeInvitePrefix + base64.RawURLEncoding.EncodeToString(b[:])
-}
-
-func parseBridgeInvite(code string) (bridgeInvite, error) {
-	code = strings.TrimSpace(code)
-	encoded, ok := strings.CutPrefix(code, bridgeInvitePrefix)
-	if ok && len(encoded) == base64.RawURLEncoding.EncodedLen(12) {
-		if b, err := base64.RawURLEncoding.Strict().DecodeString(encoded); err == nil && len(b) == 12 {
-			i := bridgeInvite{binary.BigEndian.Uint32(b[:4]), binary.BigEndian.Uint64(b[4:])}
-			if i.room != 0 && i.token != 0 {
-				return i, nil
-			}
-		}
-	}
-	return bridgeInvite{}, errors.New("Bridge 邀请无效，请粘贴房主生成的完整 CLB1 邀请")
-}
-
 func bridgeConfigs(role string, invite bridgeInvite, patch bool) (bridge.BridgeConfig, inject.Config) {
 	cfg := bridge.DefaultBridgeConfig(role)
-	cfg.Room, cfg.RelayToken = invite.room, invite.token
-	cfg.RelayAddr = bridge.CloudRelayPresetAddr
+	cfg.Room, cfg.RelayToken = invite.Room, invite.RelayToken
+	cfg.RelayAddr = invite.RelayAddr
+	cfg.WANBind = ":0" // Use a dual-stack WAN socket where supported.
 	cfg.RequireRelay = true
-	cfg.STUNServers = []string{"stun.l.google.com:19302"}
+	cfg.STUNServers = invite.STUNServers
 
 	dll := bridge.HostBridgeDLLConfig()
 	if role == bridge.RoleClient {
@@ -229,6 +186,7 @@ func (a *app) updateBridgeControls() {
 	idle := !p.injecting && p.bridgeSession == nil
 	host := p.injectRole.CurrentIndex() == 1
 	p.bridgeToggle.SetEnabled(!p.injecting)
+	p.bridgeSettings.SetEnabled(idle)
 	p.injectRole.SetEnabled(idle)
 	p.injectPatch.SetEnabled(idle)
 	p.injectHost.SetEnabled(!on)
@@ -260,7 +218,7 @@ func (a *app) toggleBridge() {
 	}
 	a.updateBridgeControls()
 	if on {
-		a.say("已启用 Bridge 实验选项。房主生成邀请，客机粘贴同一邀请，然后各自注入。")
+		a.say("已启用 Bridge。房主在「中继设置」中配置服务器后生成邀请，客机粘贴同一邀请，然后各自注入。")
 	} else {
 		a.play.bridgeInvite.SetText("")
 		a.say("Bridge 已关闭。下一次注入将使用原直连设置。")
@@ -268,14 +226,28 @@ func (a *app) toggleBridge() {
 }
 
 func (a *app) generateBridgeInvite() {
-	invite, err := newBridgeInvite()
+	path, err := bridgeSettingsPath()
+	if err != nil {
+		a.say(err.Error())
+		return
+	}
+	settings, err := readBridgeSettings(path)
+	if err != nil {
+		a.say("无法读取 Bridge 中继设置：" + err.Error())
+		return
+	}
+	a.showNewBridgeInvite(settings)
+}
+
+func (a *app) showNewBridgeInvite(settings bridgeSettings) {
+	invite, err := newBridgeInvite(settings)
 	if err != nil {
 		a.say("无法生成 Bridge 邀请：" + err.Error())
 		return
 	}
 	a.play.bridgeInvite.SetText(invite.code())
 	a.updateBridgeControls()
-	a.say(fmt.Sprintf("Bridge 房间 %08X 已生成，请将邀请私发给好友。", invite.room))
+	a.say(fmt.Sprintf("Bridge 房间 %08X 已生成，请将邀请私发给可信好友。", invite.Room))
 }
 
 func (a *app) copyBridgeInvite() {
@@ -320,7 +292,7 @@ func (a *app) doBridgeInject(g inject.Game, tool inject.Tool) {
 				p.bridgeNote.SetText("Bridge：" + message)
 				a.say(message + "：" + err.Error())
 			} else {
-				p.bridgeNote.SetText(fmt.Sprintf("Bridge：已启动，房间 %08X 已注册", invite.room))
+				p.bridgeNote.SetText(fmt.Sprintf("Bridge：已启动，房间 %08X 已注册", invite.Room))
 				a.say("Bridge 已启动并完成注入。请从游戏的局域网界面联机。")
 			}
 			a.updateBridgeControls()
