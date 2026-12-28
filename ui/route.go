@@ -104,6 +104,14 @@ func (a *app) guardRoute(target string) bool {
 // guardCheck returns the guard decision without speaking, so callers can
 // combine the reason into their own error message.
 func (a *app) guardCheck(target string) (bool, string) {
+	if target == routeA {
+		if a.play.injecting {
+			return true, "请等待路线 B 的注入操作完成后再启动路线 A。"
+		}
+		if a.play.bridgeSession != nil {
+			return true, "路线 B 的 Bridge 会话尚未清理，请先点击「移除注入」。"
+		}
+	}
 	sample := a.sample
 	if sample == nil {
 		sample = a.sampleRouteState

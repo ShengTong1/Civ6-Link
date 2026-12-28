@@ -14,6 +14,22 @@ func (a *app) smoke() error {
 			return e
 		}
 	}
+	p := &a.play
+	if p.bridgeToggle == nil || p.bridgeToggle.Checked() || p.bridgeInvite.Enabled() || !p.injectHost.Enabled() {
+		return fmt.Errorf("Bridge 控件默认状态错误")
+	}
+	p.bridgeToggle.SetChecked(true)
+	p.injectRole.SetCurrentIndex(1)
+	a.generateBridgeInvite()
+	if _, err := parseBridgeInvite(p.bridgeInvite.Text()); err != nil || !p.bridgeCopy.Enabled() || p.injectHost.Enabled() {
+		return fmt.Errorf("Bridge 房主邀请控件状态错误")
+	}
+	p.injectRole.SetCurrentIndex(0)
+	if p.bridgeInvite.Text() != "" || p.bridgeGenerate.Enabled() || !p.bridgeInvite.Enabled() {
+		return fmt.Errorf("Bridge 客机邀请控件状态错误")
+	}
+	p.bridgeToggle.SetChecked(false)
+	a.updateBridgeControls()
 	a.play.input.SetText("steam://joinlobby/289070/109775241012345678/76561198000000000")
 	if !a.play.join.Enabled() || a.play.copy.Enabled() {
 		return fmt.Errorf("未识别大厅链接")
