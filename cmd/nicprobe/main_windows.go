@@ -208,7 +208,7 @@ func listen(conn *netx.PinnedConn, duration time.Duration, echo bool) error {
 		probes++
 		fmt.Printf("packet utc=%s from=%s bytes=%d probe=%q\n", timestamp(), from, n, buf[:n])
 		if echo {
-			if _, err := conn.Conn().WriteToUDP(buf[:n], from); err != nil {
+			if _, err := conn.WriteToPinned(buf[:n], from); err != nil {
 				writeErrs++
 				fmt.Printf("echo from=%s error=%q\n", from, err)
 			} else {
@@ -235,7 +235,7 @@ func send(conn *netx.PinnedConn, remote *net.UDPAddr, count int, timeout, interv
 		if err := conn.Conn().SetDeadline(start.Add(timeout)); err != nil {
 			return err
 		}
-		if _, err := conn.Conn().WriteToUDP(packet, remote); err != nil {
+		if _, err := conn.WriteToPinned(packet, remote); err != nil {
 			fmt.Printf("send utc=%s seq=%d target=%s error=%q\n", timestamp(), seq, remote, err)
 			continue
 		}

@@ -263,7 +263,7 @@ func (a *attempt) exchange(ctx context.Context) (Session, error) {
 		}
 		raw, _ := Encode(Packet{Kind: a.kind, Channel: ControlChannel, Seq: 1, Payload: a.body}, a.request)
 		_ = a.socket.SetDeadline(deadline)
-		if _, err := a.socket.WriteToUDPAddrPort(raw, a.socket.remote); err != nil {
+		if _, err := a.socket.write(raw); err != nil {
 			return Session{}, err
 		}
 		challenge := false
@@ -369,7 +369,7 @@ func (c *Client) sendLocked(kind Kind, channel byte, dst uint32, body []byte) er
 		return err
 	}
 	_ = c.socket.SetWriteDeadline(time.Now().Add(5 * time.Millisecond))
-	if _, err := c.socket.WriteToUDPAddrPort(raw, c.socket.remote); err != nil {
+	if _, err := c.socket.write(raw); err != nil {
 		return err
 	}
 	if kind == Data {

@@ -244,6 +244,13 @@ func (b *Bridge) Start() error {
 	return nil
 }
 
+func (b *Bridge) writeWAN(buf []byte, to *net.UDPAddr) (int, error) {
+	if b.wanPinned != nil {
+		return b.wanPinned.WriteToPinned(buf, to)
+	}
+	return b.wan.WriteToUDP(buf, to)
+}
+
 // Close stops all sockets and background goroutines. Safe to call multiple times.
 func (b *Bridge) Close() error {
 	b.closeOnce.Do(func() {
@@ -437,7 +444,7 @@ func (b *Bridge) sendInnerFrame(dstPeer uint32, frame []byte, isSignal bool) (bo
 		return false, err
 	}
 	if directAddr != nil {
-		_, err = b.wan.WriteToUDP(out, directAddr)
+		_, err = b.writeWAN(out, directAddr)
 		if isSignal {
 			if err == nil {
 				b.stSentDirectSignal.Add(1)
@@ -447,7 +454,7 @@ func (b *Bridge) sendInnerFrame(dstPeer uint32, frame []byte, isSignal bool) (bo
 		}
 		return err == nil, err
 	}
-	_, err = b.wan.WriteToUDP(out, b.relayAddr)
+	_, err = b.writeWAN(out, b.relayAddr)
 	if isSignal {
 		if err == nil {
 			b.stSentRelaySignal.Add(1)
@@ -540,7 +547,7 @@ func (b *Bridge) handleWANPacket(pkt []byte, from *net.UDPAddr) {
 
 		if p.typ == punchProbe {
 			ack := buildPunch(punchAck, b.cfg.Room, b.cfg.PeerID, p.src, p.nonce, b.authKey)
-			if _, err := b.wan.WriteToUDP(ack, from); err == nil {
+			if _, err := b.writeWAN(ack, from); err == nil {
 				b.stPunchAcksSent.Add(1)
 			}
 		}
@@ -839,7 +846,7 @@ func (b *Bridge) sendCVLRTo(kind byte, dst uint32, payload []byte, to *net.UDPAd
 	if err != nil {
 		return
 	}
-	_, _ = b.wan.WriteToUDP(bb, to)
+	_, _ = b.writeWAN(bb, to)
 }
 
 func (b *Bridge) sendSTUNQueries() {
@@ -861,7 +868,7 @@ func (b *Bridge) sendSTUNQueries() {
 		var txn [12]byte
 		req := newSTUNRequest(&txn)
 		b.stunPending[txn] = now
-		_, _ = b.wan.WriteToUDP(req, addr)
+		_, _ = b.writeWAN(req, addr)
 	}
 	b.mu.Unlock()
 }
@@ -895,7 +902,7 @@ func (b *Bridge) punchPeer(peerID uint32) {
 
 	for _, t := range targets {
 		frame := buildPunch(punchProbe, b.cfg.Room, b.cfg.PeerID, peerID, nonce, b.authKey)
-		if _, err := b.wan.WriteToUDP(frame, t); err == nil {
+		if _, err := b.writeWAN(frame, t); err == nil {
 			b.stPunchProbesSent.Add(1)
 		}
 	}

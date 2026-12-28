@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -63,8 +64,60 @@ type PinnedConn struct {
 	readErrs uint64
 }
 
-// Conn returns the underlying *net.UDPConn (for WriteToUDP etc.).
+// Conn returns the underlying socket for deadline and buffer configuration.
+// Use WriteToPinned and ReadFromPinned for datagrams.
 func (p *PinnedConn) Conn() *net.UDPConn { return p.conn }
+
+// WriteToPinned sends a datagram with the selected source address and interface.
+func (p *PinnedConn) WriteToPinned(buf []byte, to *net.UDPAddr) (int, error) {
+	if p.conn == nil {
+		return 0, net.ErrClosed
+	}
+	if p.nic == nil {
+		return p.conn.WriteToUDP(buf, to)
+	}
+	if to == nil {
+		return 0, net.InvalidAddrError("missing pinned UDP destination")
+	}
+	index := p.nic.IfIndex4
+	if p.family == 6 {
+		index = p.nic.IfIndex6
+	}
+	if err := checkPinnedRoute(to, p.family, index); err != nil {
+		return 0, err
+	}
+	var storage struct {
+		header wsaCmsgHdr
+		data   in6PktInfo
+	}
+	control := unsafe.Slice((*byte)(unsafe.Pointer(&storage)), unsafe.Sizeof(storage))
+	hdr := &storage.header
+	hdrSize := unsafe.Sizeof(*hdr)
+	hdr.Type = ipPktInfo
+	if p.family == 4 {
+		pi := (*inPktInfo)(unsafe.Pointer(&control[hdrSize]))
+		*pi = inPktInfo{Addr: p.nic.IPv4.As4(), IfIndex: p.nic.IfIndex4}
+		hdr.Len = hdrSize + unsafe.Sizeof(*pi)
+		hdr.Level = windows.IPPROTO_IP
+	} else {
+		pi := (*in6PktInfo)(unsafe.Pointer(&control[hdrSize]))
+		*pi = in6PktInfo{Addr: p.nic.IPv6.As16(), IfIndex: p.nic.IfIndex6}
+		hdr.Len = hdrSize + unsafe.Sizeof(*pi)
+		hdr.Level = windows.IPPROTO_IPV6
+		if dst := to.AddrPort().Addr(); dst.IsLinkLocalUnicast() || dst.IsLinkLocalMulticast() || dst.IsInterfaceLocalMulticast() {
+			scoped := *to
+			scoped.Zone = strconv.FormatUint(uint64(index), 10)
+			to = &scoped
+		}
+	}
+	n, _, err := p.conn.WriteMsgUDP(buf, control[:alignCmsg(hdr.Len)], to)
+	return n, err
+}
+
+func alignCmsg(length uintptr) uintptr {
+	align := unsafe.Alignof(wsaCmsgHdr{})
+	return (length + align - 1) &^ (align - 1)
+}
 
 // LocalAddr returns the bound local address.
 func (p *PinnedConn) LocalAddr() *net.UDPAddr {
@@ -94,7 +147,7 @@ func (p *PinnedConn) Close() error {
 //   - nic 固定：在 bind 前设置 IP_UNICAST_IF/IPV6_UNICAST_IF 与 IP_PKTINFO/IPV6_PKTINFO，
 //     并绑定到所选源地址（family 4 用 IPv4，6 用 IPv6）。失败直接返回错误，绝不回退。
 //
-// network 取 "udp4" 或 "udp6"。local 的端口用于绑定（IP 可留空，此时用 nic 的源地址）。
+// network 取 "udp4" 或 "udp6"。local 指定绑定端口，显式 IP 必须与所选源地址一致。
 func ListenPinnedUDP(ctx context.Context, network string, local *net.UDPAddr, nic *ResolvedNIC) (*PinnedConn, error) {
 	if nic == nil {
 		// auto：旧行为。
@@ -113,26 +166,38 @@ func ListenPinnedUDP(ctx context.Context, network string, local *net.UDPAddr, ni
 	default:
 		return nil, fmt.Errorf("ListenPinnedUDP 仅支持 udp4/udp6，收到 %q", network)
 	}
-	// 选定源地址：优先用 local.IP（若非空），否则用 nic 的地址。
-	bindIP := net.IP(nil)
-	if local != nil && local.IP != nil && !local.IP.IsUnspecified() {
-		bindIP = local.IP
-	} else if family == 4 && nic.HasIPv4() {
-		bindIP = net.IP(nic.IPv4.AsSlice())
-	} else if family == 6 && nic.HasIPv6() {
-		bindIP = net.IP(nic.IPv6.AsSlice())
-	}
-	if family == 4 && !nic.HasIPv4() {
+	if family == 4 && (!nic.IPv4.Is4() || nic.IPv4.IsUnspecified() || nic.IfIndex4 == 0) {
 		return nil, fmt.Errorf("%w：所选网卡没有 IPv4 地址，无法建立 IPv4 WAN", ErrNICDown)
 	}
-	if family == 6 && !nic.HasIPv6() {
+	if family == 6 && (!nic.IPv6.Is6() || nic.IPv6.Is4In6() || nic.IPv6.IsUnspecified() || nic.IfIndex6 == 0) {
 		return nil, fmt.Errorf("%w：所选网卡没有 IPv6 地址，无法建立 IPv6 WAN", ErrNICDown)
 	}
-	port := 0
-	if local != nil {
-		port = local.Port
+	source := nic.IPv4
+	zone := ""
+	if family == 6 {
+		source = nic.IPv6.WithZone("")
+		if source.IsLinkLocalUnicast() {
+			zone = strconv.FormatUint(uint64(nic.IfIndex6), 10)
+		}
 	}
-	bindAddr := &net.UDPAddr{IP: bindIP, Port: port}
+	bindAddr := &net.UDPAddr{IP: source.AsSlice(), Zone: zone}
+	if local != nil {
+		if len(local.IP) != 0 && !local.IP.IsUnspecified() && !local.IP.Equal(bindAddr.IP) {
+			return nil, fmt.Errorf("%w：%s 与所选源地址 %s 不同", ErrNICStaleAddr, local.IP, source)
+		}
+		if local.Zone != "" {
+			if family != 6 {
+				return nil, net.InvalidAddrError("IPv4 pinned source cannot have a zone")
+			}
+			if _, err := pinnedZone(source.WithZone(local.Zone), nic.IfIndex6); err != nil {
+				return nil, err
+			}
+		}
+		bindAddr.Port = local.Port
+	}
+	// Keep socket options, send metadata and the receive filter on one snapshot.
+	selected := *nic
+	nic = &selected
 
 	lc := net.ListenConfig{
 		Control: func(network, address string, c syscall.RawConn) error {
@@ -244,7 +309,7 @@ func (p *PinnedConn) metaMatches(m PinnedRecvMeta) bool {
 	if p.family == 6 {
 		wantIdx = p.nic.IfIndex6
 	}
-	if m.IfIndex != 0 && wantIdx != 0 && m.IfIndex != wantIdx {
+	if wantIdx == 0 || m.IfIndex != wantIdx {
 		return false
 	}
 	// 本地目的地址校验：单播必须严格匹配所选源地址；广播/组播在 v4 允许（定向广播）。
@@ -280,7 +345,7 @@ func parsePktInfo(oob []byte, family int) (PinnedRecvMeta, bool) {
 	for off+hdrSize <= len(oob) {
 		hdr := (*wsaCmsgHdr)(unsafe.Pointer(&oob[off]))
 		total := int(hdr.Len)
-		if total < hdrSize || off+total > len(oob) {
+		if total < hdrSize || total > len(oob)-off {
 			break
 		}
 		data := oob[off+hdrSize : off+total]
@@ -300,12 +365,7 @@ func parsePktInfo(oob []byte, family int) (PinnedRecvMeta, bool) {
 				return meta, true
 			}
 		}
-		// 对齐到 4 字节边界（WSA_CMSG_ALIGN）。
-		al := (total + 3) &^ 3
-		if al == 0 {
-			break
-		}
-		off += al
+		off += int(alignCmsg(hdr.Len))
 	}
 	return meta, false
 }

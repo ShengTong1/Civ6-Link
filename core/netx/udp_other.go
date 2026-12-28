@@ -16,6 +16,10 @@ func ListenPinnedUDP(context.Context, string, *net.UDPAddr, *ResolvedNIC) (*Pinn
 
 func (*PinnedConn) Conn() *net.UDPConn { return nil }
 
+func (*PinnedConn) WriteToPinned([]byte, *net.UDPAddr) (int, error) {
+	return 0, errWindowsNIC
+}
+
 func (*PinnedConn) ReadFromPinned([]byte) (int, *net.UDPAddr, error) {
 	return 0, nil, errWindowsNIC
 }
