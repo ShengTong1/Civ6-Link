@@ -1,0 +1,27 @@
+[Unit]
+Description=CivLink B-line UDP relay and STUN
+After=network.target
+
+[Service]
+Type=simple
+User=civlink-relay
+EnvironmentFile=/etc/civlink-relay/relay.env
+ExecStart=/usr/local/lib/civlink-relay/civlink-relay --relay-bind 0.0.0.0:34800 --stun-bind 0.0.0.0:3478
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

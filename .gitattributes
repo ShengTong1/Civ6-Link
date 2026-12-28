@@ -1,0 +1,2 @@
+/scripts/relay-install.sh text eol=lf
+/scripts/civlink-relay.service text eol=lf

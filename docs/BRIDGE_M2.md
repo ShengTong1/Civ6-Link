@@ -34,7 +34,7 @@
   - 打洞帧 `CLBP`（36B）携带 `HMAC-SHA256(roomToken || roomID, header[:28])[:8]` 鉴权；收到合法 PROBE 立即回 ACK 并确认该 `src` 为直连地址；直连空闲超过 `DirectIdleTimeout`（默认 12s）自动切回 CVLR 中继。
   - 每条数据帧**只走一条路径**（直连优先、否则中继），不做中继+直连双发，避免重复交付。
   - Windows 下中继停止后向本地已关闭端口发包会触发 ICMP 不可达（`WSAECONNRESET`），`wanLoop` 已专门容错处理（计数、短暂退避、继续读），不会导致直连 P2P 中断。
-- **安全与边界**：Bridge 本机 DLL 侧监听强制为回环 IP（`DataBind` 非回环直接拒绝配置）；本地中继模拟器 `LocalRelayServer` 与 `simlab` 强制只允许绑定回环地址；`BridgeConfig` 不内置默认云中继地址，调用方必须显式传入 `RelayAddr`（云端预设常量单独放在 `CloudRelayPresetAddr = "43.155.178.217:34800"`）。
+- **安全与边界**：Bridge 本机 DLL 侧监听强制为回环 IP（`DataBind` 非回环直接拒绝配置）；`simlab` 强制使用回环地址，生产中继的监听与部署见 [服务端部署](SERVER_DEPLOY.md)；`BridgeConfig` 不内置默认云中继地址，调用方必须显式传入 `RelayAddr`（云端预设常量单独放在 `CloudRelayPresetAddr = "43.155.178.217:34800"`）。
 
 ## 2. 三个雷区的源码核对与对策
 
