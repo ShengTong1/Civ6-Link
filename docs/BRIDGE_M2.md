@@ -2,16 +2,15 @@
 
 > 分支：`feat/m2-injciv6-bridge`　基线：`feat/m0-m1-dual-track`（`3e71509`，其父为 `main` / tag `v2.0.3-baseline`）
 > 注：`main` 的首次提交 `f413794`（`v2.0.3-baseline`）单独检出时 `ui/route.go` 引用了尚未入库的 M0 辅助符号导致 `go build ./...` 失败；`3e71509` 已补齐该文件，故本分支叠在 `3e71509` 之上，与 M0 分支合并为纯 fast-forward（仅新增 18 个文件，不改任何 M0/M1 文件）。
-> 范围：仅新增 `core/bridge/`（含子包 `simdll`、`simlab`）、`cmd/bridgelab/`、`docs/BRIDGE_M2.md`。
-> **未修改** `ui/`、`core/ipc`、`core/wan`、`core/inject`、`native/injciv6` 或 `main.go` 中的任何既有文件；默认完全不改变原 B 线直连行为。
+> 发现端口补丁位于 `feat/m2-bridge-discovery-patch`，覆盖 `native/injciv6/`、Bridge 配置和本地仿真。通过客机 DLL 配置启用，UI 接入留待后续。
 
 ## 1. 架构与数据流
 
-`hookdll64.dll` 保持零改写、只讲明文 `ICV6`（`49 43 56 36 5A 02`）。Bridge 作为独立进程/Go 组件挂在 DLL 外侧：
+`hookdll64.dll` 继续使用明文 `ICV6`（`49 43 56 36 5A 02`）。Bridge 作为独立进程或 Go 组件与 DLL 通过回环 UDP 通信。
 
 - **客机侧**：
   - Guest Bridge 在回环地址监听隔离端口：数据 `127.0.0.1:46300`（默认），发现 `127.0.0.1:46301..46304`（默认 4 个口）。
-  - DLL 配置使用 `GuestBridgeDLLConfig(dataPort)`：`role="client"`、`host_address="127.0.0.1"`、`host_port=46300`、**`enable_p2p=false`**、`mtu_clamp_1200=false`（源码 `icv6_config.h:22` 标注该字段为 `reserved`，不能依赖它防截断）。
+  - 客机 DLL 预设写入 `role="client"`、`host_address="127.0.0.1"`、`host_port=46300`、`bridge_discovery_base=46301`、`enable_p2p=false`、`mtu_clamp_1200=false`。`mtu_clamp_1200` 是保留字段，MTU 由 Bridge 分片处理。
   - Guest Bridge 把本机 DLL 发来的 ICV6 数据报封装为 Bridge 内层帧，发往 Host Bridge（优先已确认的 P2P 直连 UDP，未确认或直连失联时回落 CVLR 中继 `UDP 34800`）。
 - **Host 侧（规避 `hp->ep` 覆盖的核心）**：
   - Host Bridge 为**每个远端 Bridge 客机（按 Bridge `PeerID`）单独创建一个绑定 `127.0.0.1:0` 的 UDP socket `S_g`**（`bridge.go:getOrCreateRoute`），并用 `S_g` 把该客机的游戏会话包发往本机 DLL 的 `62056`（可配置 `HostGameTarget`）、发现包发往对应 `HostDiscTargets[idx]`（默认 `62900..62903`）。
@@ -45,29 +44,19 @@
 | **B. `hp->ep` 覆盖** | `overlay_engine.cpp:459,487,525-529`：收到 `JOIN_REQ`/`HEARTBEAT`/`DIRECT_DATA` 且 `hp->ep != from` 时直接 `hp->ep = from` 并广播 `PeerTable`；`icv6_util.h:40` `operator!=` 比较 IP+端口；`client_game_receive` 的 `same_addr` 只比 IP | Host Bridge 每个远端 Bridge 客机分配**独立 `127.0.0.1:0` socket**；所有 ICV6 `enable_p2p=false`（双方配置强制），双层 P2P 不打架 | 负面控制测试 `TestHPEPOverwriteTrapNegativeControl` 复现单 socket 下 2 个 VIP 共用一个 `hp->ep` 及跨端口覆盖；正面 `simlab` 验证 3 客机 3 个不同 `hp->ep`、0 次覆盖、6 个有向客机组合 + 12 个房主↔客机有向组合零串包、广播各收 1 份 |
 | **C/D. 端口隔离** | `fkhook.cpp:492-495` DLL 接管 `game_port`（默认 62056）和 `discovery_port_base..+99`（默认 62900..62999）；`CivLink-work` 曾在 62057 冲突 | 客机 Bridge 只用 `46300` 与 `46301..46304`（可配置但 `ValidateGuestBridgePorts` 强制拒绝 62056/62057/62900-62999 及内部重叠）；Host Bridge 每客机 socket 用 `127.0.0.1:0`（内核分配临时端口，Windows 动态端口段远离上述端口）；Bridge 自身 `PeerID` 不占用 34837（A 线 CL2 用） | `TestGuestBridgePortIsolationRules`、`simlab` 端口隔离断言（本机仿真为模拟 3 台独立 PC，客机 Bridge 分别绑 `127.0.0.1`、`127.0.0.2`、`127.0.0.3` 上的同一组端口 46300/46301..46304） |
 
-## 3. 重要源码新发现（需要 owner 拍板 / 后续 DLL 微调）
+## 3. Bridge 模式下的房间发现（方案 A）
 
-**客机广播发现目的端口被 `client_lobby_send` 覆盖为游戏原始端口（`62900..62903`）**：
-
-- `overlay_engine.cpp:1209-1211`：
-  ```cpp
-  Endpoint t = h;
-  t.port = to.port;   // to.port 是游戏广播的目的端口（62900+idx），忽略了 host_port(46300)
-  send(chan, t, req, kDiscoverReqLen);
-  ```
-- 结果：在 `discovery_port_base = 62900`（拦截游戏 `62900..62999` 广播所必需，`fkhook.cpp:355-359` 也用同一 `g_disc_base` 判定）时，未修改的 DLL 会把 `MSG_DISCOVER_REQ` 直接发往 **`127.0.0.1:62900..62903`**，而不是 Bridge 的 `46301..46304`；把 `discovery_port_base` 改成 46301 又会导致游戏发往 `62900` 的广播不被 DLL 接管（`looks_like_discovery` / `is_disc` 不匹配而 `SR_PASSTHROUGH`）。
-- 本原型处理（不违反“绝不占用 62900-62999”的硬约束）：
-  1. Bridge 已完整支持在 `46301..46304` 上收发发现请求/应答（`simlab` 与 `bridgelab` 直接对 `46301..` 发 `MSG_DISCOVER_REQ`，3/3 往返各 1 份通过）；`46300` 上的游戏会话层（`169.254.254.1` VIP 直连 `MSG_DIRECT_DATA` 等）完全畅通。
-  2. 真实游戏免手工搜房要走通 `46301..46304`，建议 owner 选择：
-     - **方案 A（推荐）**：后续单独给 `hookdll64.dll` 一个极小补丁（本任务不碰 native）：当配置处于 Bridge 模式时，`client_lobby_send` 用 `t.port = <BridgeDiscBase> + idx`（或复用 `host_port` 推导）替代 `to.port`，直联模式保持原行为。
-     - **方案 B**：客机游戏内通过已知主机 VIP/好友邀请/房间加入方式直接触发会话层 `169.254.254.1` 流量（不依赖 62900 广播），会话层无需 DLL 改动即可走通 Bridge。
+- `discovery_port_base` 仍为游戏发现端口基址（默认 `62900`），DLL 使用它识别 `62900..62999` 的游戏广播。客机 DLL 的 `bridge_discovery_base` 默认缺失或为 `0`，此时沿用原有目的端口、原始发现包回退和广播扇出。重载 JSON 时删除该字段即可关闭 Bridge 发现路由。
+- 客机在 `bridge_discovery_base` 非零时取 `idx = to.port - discovery_port_base`。对于索引 `0..3`，DLL 只向配置的本地 Bridge 地址发送 `MSG_DISCOVER_REQ`，目的端口为 `bridge_discovery_base + idx`。Guest Bridge 使用通道 `1 + idx`，Host Bridge 按同一索引转到 `HostDiscTargets[idx]`（默认 `62900 + idx`）。
+- 房主 DLL 从收到请求的发现端口向 Host Bridge 的每客机套接字发出 `MSG_DISCOVER_RESP`。Guest Bridge 从原发现通道回送给客机 DLL。客机 DLL 把来源端口还原成游戏发现端口，并使用本地 Bridge 的 `host_port` 作为选中该房间后的加入端口。应答载荷里的游戏端口仍由房主 DLL 按 ICV6 协议填写。
+- 默认客机预设使用 `GuestBridgeDLLConfig(dataPort)`。自定义端口时用 `GuestBridgeDLLConfigForPorts(dataPort, discBase)`，两个参数须与 Guest Bridge 的 `DataPort` 和 `DiscPortBase` 一致。房主预设和 CL2 预设省略 `bridge_discovery_base`。
 
 ## 4. 端口与配置规划
 
 | 用途 | 端口 | 说明 |
 | --- | --- | --- |
 | 客机 Bridge 数据口（面向本机 DLL） | `127.0.0.1:46300`（默认，可动态探测空闲） | `GuestBridgeDLLConfig` 写入 `host_address="127.0.0.1"`, `host_port=46300` |
-| 客机 Bridge 发现口（面向本机 DLL） | `127.0.0.1:46301..46304`（4 口） | 见第 3 节说明 |
+| 客机 Bridge 发现口（面向本机 DLL） | `127.0.0.1:46301..46304`（4 口） | 客机 DLL 配置 `bridge_discovery_base=46301` |
 | 房主 Bridge 每客机回环源端口 | `127.0.0.1:0`（每客机独立） | 对应 DLL 的 `hp->ep` |
 | 房主游戏/发现目标（DLL 侧） | `127.0.0.1:62056` / `62900..62903` | 生产默认；测试由模拟器注入临时端口 |
 | B 线云端 Bridge 中继/信令 | **`UDP 34800`** | 与 A 线 EasyTier `UDP 34837` 隔离 |
@@ -88,10 +77,24 @@ $env:PATH = 'D:\CivLink\CivLink-work\tools\go\bin;' + $env:PATH
 $env:GOFLAGS = '-mod=vendor'; $env:GOPROXY = 'off'
 go vet ./...
 go build ./...
-go test ./...
+go test ./... -count=1
+go test ./... -short -count=1
 go run ./cmd/bridgelab -mode both -rounds 3
 go run ./cmd/bridgelab -mode both -rounds 3 -local-relay-port 34800  # 仅绑本机 127.0.0.1:34800
-go run ./cmd/bridgelab -print-config
+go run ./cmd/bridgelab -print-config -data-port 46310 -disc-port 46320
 ```
 
 `bridgelab` 只做回环模拟，不连接云服务器、不注入游戏进程、不需要管理员权限、不开 Wintun。
+
+原生回归测试 `native/injciv6/tests/bridge_discovery.cpp` 使用内存中的 `EngineIO`，覆盖直连目的端口和原始回退、默认与自定义 Bridge 索引映射、房主应答和客机加入端口。可在仓库根目录用打包脚本使用的 Zig 工具链运行。
+
+```powershell
+New-Item -ItemType Directory -Path build -Force | Out-Null
+zig c++ -target x86_64-windows-gnu -std=gnu++17 -Inative/injciv6/inc `
+    native/injciv6/tests/bridge_discovery.cpp native/injciv6/src/overlay_engine.cpp `
+    native/injciv6/src/icv6_config.cpp native/injciv6/src/icv6_log.cpp `
+    -lws2_32 -o build/bridge-discovery-test.exe
+.\build\bridge-discovery-test.exe
+```
+
+正式构建由 `scripts/package.ps1` 调用 `scripts/build-inject.ps1` 重建 DLL 和注入工具，生成 `build/inject-sha256.txt`，并用 Go 链接参数固定两个 SHA-256。

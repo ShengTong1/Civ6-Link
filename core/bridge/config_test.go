@@ -42,35 +42,58 @@ func TestGuestBridgePortIsolationRules(t *testing.T) {
 
 func TestBridgeDLLPresetsAndJSONSchema(t *testing.T) {
 	g := GuestBridgeDLLConfig(0)
-	if g.EnableP2P || g.HostAddress != "127.0.0.1" || g.HostPort != 46300 || g.Role != RoleClient || g.MtuClamp1200 {
+	if g.EnableP2P || g.HostAddress != "127.0.0.1" || g.HostPort != 46300 || g.Role != RoleClient || g.MtuClamp1200 ||
+		g.BridgeDiscoveryBase != 46301 {
 		t.Fatalf("guest preset mismatch: %+v", g)
 	}
 	if err := g.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	js, _ := json.Marshal(g)
-	for _, key := range []string{`"host_address":"127.0.0.1"`, `"host_port":46300`, `"enable_p2p":false`, `"discovery_port_base":62900`} {
+	for _, key := range []string{`"host_address":"127.0.0.1"`, `"host_port":46300`, `"enable_p2p":false`, `"discovery_port_base":62900`, `"bridge_discovery_base":46301`} {
 		if !strings.Contains(string(js), key) {
 			t.Fatalf("guest JSON missing %s: %s", key, js)
 		}
 	}
 
 	h := HostBridgeDLLConfig()
-	if h.Role != RoleHost || h.EnableP2P || h.HostPort != 62056 || h.HostAddress != "" {
+	if h.Role != RoleHost || h.EnableP2P || h.HostPort != 62056 || h.HostAddress != "" || h.BridgeDiscoveryBase != 0 {
 		t.Fatalf("host preset mismatch: %+v", h)
 	}
 	if err := h.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	js, _ = json.Marshal(h)
+	if strings.Contains(string(js), "bridge_discovery_base") {
+		t.Fatalf("host JSON should omit the guest discovery field: %s", js)
+	}
 
 	for _, hostIP := range []string{"", CL2HubIP} {
 		v := VLANBroadcastOverlayDLLConfig(hostIP)
-		if v.Mode != "vlan_broadcast" || v.EnableP2P || v.HostAddress != hostIP {
+		if v.Mode != "vlan_broadcast" || v.EnableP2P || v.HostAddress != hostIP || v.BridgeDiscoveryBase != 0 {
 			t.Fatalf("vlan overlay preset mismatch: %+v", v)
 		}
 		if err := v.Validate(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestDLLBridgeDiscoveryValidation(t *testing.T) {
+	g := GuestBridgeDLLConfigForPorts(46310, 46320)
+	if err := g.Validate(); err != nil || g.HostPort != 46310 || g.BridgeDiscoveryBase != 46320 {
+		t.Fatalf("custom guest preset: %+v, %v", g, err)
+	}
+	for _, base := range []uint16{46308, 62056, 62897, 65533} {
+		g.BridgeDiscoveryBase = base
+		if err := g.Validate(); err == nil {
+			t.Errorf("accepted invalid bridge discovery base %d", base)
+		}
+	}
+	h := HostBridgeDLLConfig()
+	h.BridgeDiscoveryBase = DefaultClientDiscPortBase
+	if err := h.Validate(); err == nil {
+		t.Error("accepted bridge discovery base on host")
 	}
 }
 

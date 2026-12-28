@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -238,7 +239,10 @@ func Run(opts Options) (Report, error) {
 			}
 		}
 
-		sc, err := simdll.NewSimClient(gb.DataLocalAddr().String(), gb.DiscLocalAddrs(), false)
+		dllCfg := bridge.GuestBridgeDLLConfigForPorts(cfg.DataPort, cfg.DiscPortBase)
+		dllCfg.HostAddress = cfg.DataBind
+		hostAddr := net.JoinHostPort(dllCfg.HostAddress, strconv.Itoa(int(dllCfg.HostPort)))
+		sc, err := simdll.NewSimClient(hostAddr, dllCfg.DiscoveryPortBase, dllCfg.BridgeDiscoveryBase, dllCfg.EnableP2P)
 		if err != nil {
 			return r, err
 		}
@@ -325,24 +329,27 @@ func Run(opts Options) (Report, error) {
 		r.check(true, "HolePunch=false mode: Bridge outer P2P disabled, traffic uses CVLR relay fallback only")
 	}
 
-	// 3. Discovery through Bridge discovery ports (46301..46304).
+	// 3. Exercise every game discovery slot through each guest Bridge.
 	discOK := true
 	discReplies := 0
-	for i, sc := range guestClients {
-		idx := i % bridge.ClientDiscPortCount
-		if err := sc.Discover(idx); err != nil {
-			discOK = false
-			continue
-		}
-		select {
-		case d := <-sc.DiscInbox:
-			if len(d.Data) >= 4 && bytes.HasPrefix(d.Data, simdll.LobbyResp[:]) && bytes.Contains(d.Data, []byte("CL-BRIDGE-SIM")) && d.SrcPort == hostSim.GamePort() {
-				discReplies++
-			} else {
+	for _, sc := range guestClients {
+		for idx := uint16(0); idx < bridge.ClientDiscPortCount; idx++ {
+			gamePort := bridge.DefaultDiscPortBase + idx
+			if err := sc.Discover(gamePort); err != nil {
+				discOK = false
+				continue
+			}
+			select {
+			case d := <-sc.DiscInbox:
+				if d.SrcPort == gamePort && d.GamePort == opts.DataPort &&
+					bytes.HasPrefix(d.Data, simdll.LobbyResp[:]) && bytes.Contains(d.Data, []byte("CL-BRIDGE-SIM")) {
+					discReplies++
+				} else {
+					discOK = false
+				}
+			case <-time.After(2 * time.Second):
 				discOK = false
 			}
-		case <-time.After(2 * time.Second):
-			discOK = false
 		}
 	}
 	time.Sleep(120 * time.Millisecond)
@@ -351,9 +358,11 @@ func Run(opts Options) (Report, error) {
 			discOK = false // duplicate discovery responses
 		}
 	}
-	r.DiscoveryOK = discOK && discReplies == r.Guests
+	wantDiscReplies := r.Guests * bridge.ClientDiscPortCount
+	r.DiscoveryOK = discOK && discReplies == wantDiscReplies
 	r.DiscoveryReplies = discReplies
-	r.check(r.DiscoveryOK, fmt.Sprintf("lobby discovery forwarded over Bridge 46301.. ports and returned exactly 1 DISCOVER_RESP per guest (%d/%d)", discReplies, r.Guests))
+	r.check(r.DiscoveryOK, fmt.Sprintf("lobby discovery forwarded over Bridge ports %d..%d and returned one reply per guest and channel (%d/%d)",
+		opts.DiscPortBase, opts.DiscPortBase+bridge.ClientDiscPortCount-1, discReplies, wantDiscReplies))
 
 	// 4. Unicast + broadcast + MTU checks (pre-cutover).
 	for round := 0; round < opts.Rounds; round++ {

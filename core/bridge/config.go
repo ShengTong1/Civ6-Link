@@ -277,6 +277,7 @@ type DLLConfig struct {
 	HostPort            uint16 `json:"host_port"`
 	GamePort            uint16 `json:"game_port"`
 	DiscoveryPortBase   uint16 `json:"discovery_port_base"`
+	BridgeDiscoveryBase uint16 `json:"bridge_discovery_base,omitempty"`
 	EnableP2P           bool   `json:"enable_p2p"`
 	EnableEnginePatch   bool   `json:"enable_engine_patch"`
 	VlanBroadcastFanout bool   `json:"vlan_broadcast_fanout"`
@@ -301,6 +302,14 @@ func (c DLLConfig) Validate() error {
 	if c.HostPort == 0 || c.GamePort == 0 || c.DiscoveryPortBase == 0 || c.DiscoveryPortBase > 65535-99 {
 		return errors.New("port fields must be 1..65535 and discovery_port_base <= 65436")
 	}
+	if c.BridgeDiscoveryBase != 0 {
+		if c.Role != RoleClient {
+			return errors.New("bridge_discovery_base is only used by the client")
+		}
+		if err := ValidateGuestBridgePorts(c.HostPort, c.BridgeDiscoveryBase); err != nil {
+			return err
+		}
+	}
 	if c.LogLevel < 0 || c.LogLevel > 3 {
 		return errors.New("log_level must be 0..3")
 	}
@@ -311,11 +320,19 @@ func (c DLLConfig) Validate() error {
 }
 
 // GuestBridgeDLLConfig builds the injciv6 config for a guest joining through a
-// local Bridge. enable_p2p is always false; host_port points to the Bridge's
-// isolated loopback data port (46300 by default), never 62057/62900.
+// local Bridge listening on the default discovery ports.
 func GuestBridgeDLLConfig(dataPort uint16) DLLConfig {
+	return GuestBridgeDLLConfigForPorts(dataPort, DefaultClientDiscPortBase)
+}
+
+// GuestBridgeDLLConfigForPorts uses the same data and discovery ports as the
+// local Guest Bridge. Zero selects the default for either port.
+func GuestBridgeDLLConfigForPorts(dataPort, discBase uint16) DLLConfig {
 	if dataPort == 0 {
 		dataPort = DefaultClientDataPort
+	}
+	if discBase == 0 {
+		discBase = DefaultClientDiscPortBase
 	}
 	return DLLConfig{
 		Version:             2,
@@ -325,6 +342,7 @@ func GuestBridgeDLLConfig(dataPort uint16) DLLConfig {
 		HostPort:            dataPort,
 		GamePort:            DefaultGamePort,
 		DiscoveryPortBase:   DefaultDiscPortBase,
+		BridgeDiscoveryBase: discBase,
 		EnableP2P:           false,
 		EnableEnginePatch:   true,
 		VlanBroadcastFanout: true,

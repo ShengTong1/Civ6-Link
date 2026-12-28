@@ -16,15 +16,23 @@ type clientPeerObs struct {
 	flags   byte
 }
 
+const discoveryPortCount = 4 // configured-host discovery channels in overlay_engine.cpp
+
+type DiscoveryReply struct {
+	Delivered
+	GamePort uint16 // effective port used when selecting the discovered host
+}
+
 // SimClient mirrors client_game_receive / client_game_send / client_lobby_*
 // from overlay_engine.cpp over real loopback sockets.
 type SimClient struct {
-	gameConn    *net.UDPConn
-	lobbyConn   *net.UDPConn
-	hostEp      *net.UDPAddr
-	discTargets []*net.UDPAddr
-	enableP2P   bool
-	nonce       uint64
+	gameConn            *net.UDPConn
+	lobbyConn           *net.UDPConn
+	hostEp              *net.UDPAddr
+	discoveryBase       uint16
+	bridgeDiscoveryBase uint16
+	enableP2P           bool
+	nonce               uint64
 
 	mu         sync.Mutex
 	joined     bool
@@ -35,7 +43,7 @@ type SimClient struct {
 	cpeers     map[uint32]clientPeerObs
 
 	AppInbox  chan Delivered
-	DiscInbox chan Delivered
+	DiscInbox chan DiscoveryReply
 
 	overflow  atomic.Uint64
 	ctxDone   chan struct{}
@@ -43,8 +51,8 @@ type SimClient struct {
 	wg        sync.WaitGroup
 }
 
-func NewSimClient(hostBridgeDataAddr string, bridgeDiscAddrs []*net.UDPAddr, enableP2P bool) (*SimClient, error) {
-	hep, err := net.ResolveUDPAddr("udp4", hostBridgeDataAddr)
+func NewSimClient(hostDataAddr string, discoveryBase, bridgeDiscoveryBase uint16, enableP2P bool) (*SimClient, error) {
+	hep, err := net.ResolveUDPAddr("udp4", hostDataAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -66,13 +74,11 @@ func NewSimClient(hostBridgeDataAddr string, bridgeDiscAddrs []*net.UDPAddr, ena
 	}
 	c := &SimClient{
 		gameConn: gc, lobbyConn: lc, hostEp: hep, enableP2P: enableP2P, nonce: nonce,
+		discoveryBase: discoveryBase, bridgeDiscoveryBase: bridgeDiscoveryBase,
 		cpeers:    make(map[uint32]clientPeerObs),
 		AppInbox:  make(chan Delivered, 32768),
-		DiscInbox: make(chan Delivered, 32768),
+		DiscInbox: make(chan DiscoveryReply, 32768),
 		ctxDone:   make(chan struct{}),
-	}
-	for _, d := range bridgeDiscAddrs {
-		c.discTargets = append(c.discTargets, copyAddr(d))
 	}
 	c.wg.Add(3)
 	go c.gameLoop()
@@ -147,7 +153,7 @@ func (c *SimClient) lobbyLoop() {
 	buf := make([]byte, 65536)
 	for {
 		_ = c.lobbyConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-		n, _, err := c.lobbyConn.ReadFromUDP(buf)
+		n, from, err := c.lobbyConn.ReadFromUDP(buf)
 		if err != nil {
 			select {
 			case <-c.ctxDone:
@@ -161,7 +167,19 @@ func (c *SimClient) lobbyLoop() {
 		}
 		b := buf[:n]
 		if isOverlay(b) && b[6] == MsgDiscoverResp && len(b) >= 20 {
-			c.DiscInbox <- Delivered{FromVIP: get32(b[8:12]), SrcPort: get16(b[12:14]), Data: append([]byte(nil), b[16:]...)}
+			gamePort := get16(b[12:14])
+			lobbyPort := uint16(from.Port)
+			idx := from.Port - int(c.bridgeDiscoveryBase)
+			if c.bridgeDiscoveryBase != 0 && idx >= 0 && idx < discoveryPortCount {
+				gamePort = uint16(c.hostEp.Port)
+				lobbyPort = c.discoveryBase + uint16(idx)
+			} else if gamePort == 0 {
+				gamePort = uint16(c.hostEp.Port)
+			}
+			c.DiscInbox <- DiscoveryReply{
+				Delivered: Delivered{FromVIP: get32(b[8:12]), SrcPort: lobbyPort, Data: append([]byte(nil), b[16:]...)},
+				GamePort:  gamePort,
+			}
 		}
 	}
 }
@@ -424,17 +442,22 @@ func (c *SimClient) SendRawGame(b []byte) error {
 	return err
 }
 
-// Discover sends MSG_DISCOVER_REQ from the simulated lobby socket to Bridge's
-// discovery port for discIdx (0..3).
-func (c *SimClient) Discover(discIdx int) error {
-	if discIdx < 0 || discIdx >= len(c.discTargets) {
-		return errors.New("discIdx out of range")
+// Discover models the overlay request produced by a game broadcast to gamePort.
+func (c *SimClient) Discover(gamePort uint16) error {
+	idx := int(gamePort) - int(c.discoveryBase)
+	if idx < 0 || idx >= discoveryPortCount {
+		return errors.New("game discovery port outside configured-host channels")
+	}
+	target := *c.hostEp
+	target.Port = int(gamePort)
+	if c.bridgeDiscoveryBase != 0 {
+		target.Port = int(c.bridgeDiscoveryBase) + idx
 	}
 	b := make([]byte, 20)
 	writeHdr(b, MsgDiscoverReq, c.hdrFlags())
 	put64(b[8:16], c.nonce)
 	copy(b[16:20], LobbyReq[:])
-	_, err := c.lobbyConn.WriteToUDP(b, c.discTargets[discIdx])
+	_, err := c.lobbyConn.WriteToUDP(b, &target)
 	return err
 }
 
