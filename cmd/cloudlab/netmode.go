@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +20,34 @@ import (
 // invitations during a loopback self-test, because CLB3 only accepts public
 // relay endpoints. The guest replaces it with the real -relay value.
 const loopbackInvitePlaceholder = "relay.cloudlab.example:34800"
+
+// Sample wire protocol.
+//
+// Every datagram carries a fixed 12-byte header:
+//
+//	[0:4]  magic "CLS1"
+//	[4]    kind (sampleKindRequest | sampleKindEcho)
+//	[5]    reserved (0)
+//	[6:8]  origin (uint16, big-endian): which side originally sent the sample
+//	[8:12] seq (uint32, big-endian): per-origin monotonic sample sequence
+//
+// The rest of the datagram is deterministic filler so the payload reaches the
+// requested -payload-size. A "request" is a fresh sample; an "echo" is the
+// responder returning the exact request bytes back to the origin. An origin
+// only ever matches an echo that carries one of its own (origin, seq) pairs,
+// so a peer's inbound requests are never mistaken for its own echoes.
+const (
+	sampleHeaderLen = 12
+	sampleMagic     = "CLS1"
+	sampleKindReq   = byte(1)
+	sampleKindEcho  = byte(2)
+
+	// originHost / originGuest tag which side minted a sample. They are only
+	// used to keep the two directions' sequence spaces disjoint on a shared
+	// wire; matching is by (origin, seq) against the local origin only.
+	originHost  = uint16(1)
+	originGuest = uint16(2)
+)
 
 // hostOptions configures -mode host.
 type hostOptions struct {
@@ -53,29 +81,41 @@ type guestOptions struct {
 }
 
 // summary holds per-direction sample statistics.
+//
+// Definitions:
+//   - Sent:    samples this side minted and transmitted.
+//   - Recv:    every datagram this side received (requests + echoes).
+//   - Matched: echoes that carried one of this side's own (origin, seq) pairs.
+//   - Lost:    Sent - Matched (samples that never got a matching echo back).
+//   - Dup:     echoes for an already-matched seq, or echoes for a seq this side
+//              never sent (stray/duplicate; never counted as matched).
+//   - RTTCount == Matched; RTT percentiles are computed over matched samples.
 type summary struct {
 	Mode        string  `json:"mode"`
 	Relay       string  `json:"relay"`
 	Channel     int     `json:"channel"`
 	PayloadSize int     `json:"payload_size"`
 	Sent        int     `json:"sent"`
-	Received    int     `json:"received"`
+	Recv        int     `json:"recv"`
+	Matched     int     `json:"matched"`
 	Lost        int     `json:"lost"`
 	LossPct     float64 `json:"loss_pct"`
+	Dup         int     `json:"dup"`
 	Bytes       int64   `json:"bytes"`
 	Packets     int64   `json:"packets"`
 	RTTCount    int     `json:"rtt_count"`
 	RTTP50Ms    float64 `json:"rtt_p50_ms"`
 	RTTP95Ms    float64 `json:"rtt_p95_ms"`
 	RTTMaxMs    float64 `json:"rtt_max_ms"`
+	RTTMinMs    float64 `json:"rtt_min_ms"`
 	ElapsedMs   int64   `json:"elapsed_ms"`
 }
 
 func (s summary) line() string {
 	return fmt.Sprintf(
-		"SUMMARY mode=%s relay=%s channel=%d payload=%d sent=%d received=%d lost=%d loss=%.2f%% bytes=%d packets=%d rtt_n=%d p50=%.3fms p95=%.3fms max=%.3fms elapsed=%dms",
-		s.Mode, s.Relay, s.Channel, s.PayloadSize, s.Sent, s.Received, s.Lost, s.LossPct,
-		s.Bytes, s.Packets, s.RTTCount, s.RTTP50Ms, s.RTTP95Ms, s.RTTMaxMs, s.ElapsedMs)
+		"SUMMARY mode=%s relay=%s channel=%d payload=%d sent=%d recv=%d matched=%d lost=%d loss=%.2f%% dup=%d bytes=%d packets=%d rtt_count=%d p50=%.3fms p95=%.3fms min=%.3fms max=%.3fms elapsed=%dms",
+		s.Mode, s.Relay, s.Channel, s.PayloadSize, s.Sent, s.Recv, s.Matched, s.Lost, s.LossPct,
+		s.Dup, s.Bytes, s.Packets, s.RTTCount, s.RTTP50Ms, s.RTTP95Ms, s.RTTMinMs, s.RTTMaxMs, s.ElapsedMs)
 }
 
 func percentile(sorted []float64, p float64) float64 {
@@ -92,24 +132,30 @@ func percentile(sorted []float64, p float64) float64 {
 	return sorted[idx]
 }
 
-func buildSummary(mode, relay string, channel, payloadSize int, sent, received int, rtts []float64, bytes int64, packets int64, elapsed time.Duration) summary {
+// buildSummary assembles a summary from matched RTT samples. sent is the
+// number of samples this side minted; matched is len(rtts) (one RTT per
+// matched echo). dup is the stray/duplicate echo count; recv is the total
+// datagram count seen.
+func buildSummary(mode, relay string, channel, payloadSize int, sent, recv, dup int, rtts []float64, bytes int64, packets int64, elapsed time.Duration) summary {
 	sort.Float64s(rtts)
 	s := summary{
 		Mode: mode, Relay: relay, Channel: channel, PayloadSize: payloadSize,
-		Sent: sent, Received: received, Bytes: bytes, Packets: packets,
+		Sent: sent, Recv: recv, Dup: dup, Bytes: bytes, Packets: packets,
 		ElapsedMs: elapsed.Milliseconds(),
 	}
-	s.Lost = sent - received
+	s.Matched = len(rtts)
+	s.Lost = sent - s.Matched
 	if s.Lost < 0 {
 		s.Lost = 0
 	}
 	if sent > 0 {
 		s.LossPct = float64(s.Lost) / float64(sent) * 100
 	}
-	s.RTTCount = len(rtts)
+	s.RTTCount = s.Matched
 	if len(rtts) > 0 {
 		s.RTTP50Ms = percentile(rtts, 50)
 		s.RTTP95Ms = percentile(rtts, 95)
+		s.RTTMinMs = rtts[0]
 		s.RTTMaxMs = rtts[len(rtts)-1]
 	}
 	return s
@@ -122,6 +168,101 @@ func emitSummary(w io.Writer, s summary, asJSON bool) {
 		return
 	}
 	fmt.Fprintln(w, s.line())
+}
+
+// encodeSample builds a sample datagram of exactly size bytes (>= header) with
+// the given kind, origin and seq stamped into the header.
+func encodeSample(size int, kind byte, origin uint16, seq uint32) []byte {
+	if size < sampleHeaderLen {
+		size = sampleHeaderLen
+	}
+	buf := make([]byte, size)
+	copy(buf[0:4], sampleMagic)
+	buf[4] = kind
+	buf[5] = 0
+	binary.BigEndian.PutUint16(buf[6:8], origin)
+	binary.BigEndian.PutUint32(buf[8:12], seq)
+	// Deterministic filler keyed by seq so a corrupted/reordered datagram is
+	// still detectable end-to-end by content.
+	for i := sampleHeaderLen; i < size; i++ {
+		buf[i] = byte(i*17) ^ byte(seq) ^ byte(seq>>8) ^ byte(origin)
+	}
+	return buf
+}
+
+// parseSample decodes the header of a sample datagram. ok is false when the
+// datagram is not a well-formed sample (wrong magic / too short).
+func parseSample(p []byte) (kind byte, origin uint16, seq uint32, ok bool) {
+	if len(p) < sampleHeaderLen || string(p[0:4]) != sampleMagic {
+		return 0, 0, 0, false
+	}
+	return p[4], binary.BigEndian.Uint16(p[6:8]), binary.BigEndian.Uint32(p[8:12]), true
+}
+
+// sampleStats accumulates per-side measurement state. It is safe for
+// concurrent use by a sender loop and a single receiver loop.
+type sampleStats struct {
+	mu      sync.Mutex
+	origin  uint16
+	sent    int
+	recv    int
+	dup     int
+	bytes   int64
+	packets int64
+	pending map[uint32]time.Time // seq -> send time, awaiting echo
+	rtts    []float64
+}
+
+func newSampleStats(origin uint16) *sampleStats {
+	return &sampleStats{origin: origin, pending: make(map[uint32]time.Time)}
+}
+
+// recordSent registers a freshly minted sample before it is transmitted so an
+// echo that races back is never treated as stray.
+func (s *sampleStats) recordSent(seq uint32, t0 time.Time) {
+	s.mu.Lock()
+	s.pending[seq] = t0
+	s.sent++
+	s.mu.Unlock()
+}
+
+// unrecordSent removes a pending sample whose send failed, so it is not
+// counted as lost.
+func (s *sampleStats) unrecordSent(seq uint32) {
+	s.mu.Lock()
+	if _, ok := s.pending[seq]; ok {
+		delete(s.pending, seq)
+		s.sent--
+	}
+	s.mu.Unlock()
+}
+
+// observe classifies one received datagram. Requests are counted as recv only
+// (the caller echoes them); echoes for our own seq are matched into RTT; any
+// other echo is a stray/duplicate.
+func (s *sampleStats) observe(kind byte, origin uint16, seq uint32, n int, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recv++
+	s.bytes += int64(n)
+	s.packets++
+	if kind != sampleKindEcho || origin != s.origin {
+		return
+	}
+	t0, ok := s.pending[seq]
+	if !ok {
+		// Echo for a seq we never sent or already matched: duplicate/stray.
+		s.dup++
+		return
+	}
+	delete(s.pending, seq)
+	s.rtts = append(s.rtts, float64(now.Sub(t0).Nanoseconds())/1e6)
+}
+
+func (s *sampleStats) snapshot() (sent, recv, dup int, rtts []float64, bytes, packets int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sent, s.recv, s.dup, append([]float64(nil), s.rtts...), s.bytes, s.packets
 }
 
 // readAdminCredential reads a 32-byte hex credential from a local file. The
@@ -161,7 +302,8 @@ func validatePayloadChannel(payloadSize, channel int) error {
 }
 
 // samplePayload builds a deterministic payload tagged with a sequence number
-// so the receiver can verify ordering and content.
+// so the receiver can verify ordering and content. Retained for the local
+// simulation helpers and tests.
 func samplePayload(size int, seq uint32) []byte {
 	data := make([]byte, size)
 	for i := range data {
@@ -174,6 +316,46 @@ func samplePayload(size int, seq uint32) []byte {
 		data[3] = byte(seq)
 	}
 	return data
+}
+
+// receiverLoop consumes datagrams until the deadline, classifying each sample
+// and echoing requests back to their sender. It returns when RecvICV6 errors
+// (deadline/cancel) or the deadline passes. onPeer, if non-nil, is called with
+// each sender's peer ID so a host can learn which guests to send to.
+func receiverLoop(ctx context.Context, client *cloudrelay.Client, stats *sampleStats, channel byte, deadline time.Time, echo func(dst uint32, payload []byte), onPeer func(peer uint32)) {
+	for {
+		if !time.Now().Before(deadline) {
+			return
+		}
+		recvCtx, cancel := context.WithDeadline(ctx, deadline)
+		msg, err := client.RecvICV6(recvCtx)
+		cancel()
+		if err != nil {
+			return
+		}
+		if onPeer != nil {
+			onPeer(msg.SrcPeer)
+		}
+		now := time.Now()
+		kind, origin, seq, ok := parseSample(msg.Payload)
+		if !ok {
+			// Not one of our samples; count it as received but do not echo.
+			stats.mu.Lock()
+			stats.recv++
+			stats.bytes += int64(len(msg.Payload))
+			stats.packets++
+			stats.mu.Unlock()
+			continue
+		}
+		stats.observe(kind, origin, seq, len(msg.Payload), now)
+		if kind == sampleKindReq {
+			// Echo the request back with the kind flipped to echo, preserving
+			// the original (origin, seq) so the origin can match it uniquely.
+			echoPayload := append([]byte(nil), msg.Payload...)
+			echoPayload[4] = sampleKindEcho
+			echo(msg.SrcPeer, echoPayload)
+		}
+	}
 }
 
 func runHost(ctx context.Context, opt hostOptions) int {
@@ -239,37 +421,33 @@ func runHost(ctx context.Context, opt hostOptions) int {
 	start := time.Now()
 	deadline := start.Add(opt.Duration)
 
-	// Host is the responder: it echoes every received sample back to its
-	// sender so the guest can measure RTT. It also sends its own numbered
-	// samples to each guest that has been seen, so both directions carry load.
+	// Host is both a responder (echoes guest requests) and a sender (mints its
+	// own numbered samples to every guest seen). Each direction is matched by
+	// its own (origin, seq); the host never counts a guest request as its echo.
+	stats := newSampleStats(originHost)
+
 	var mu sync.Mutex
-	rtts := []float64{}
-	received := 0
-	sent := 0
-	var bytesIn, pktsIn int64
 	seen := map[uint32]bool{}
 
-	// Responder goroutine.
+	echo := func(dst uint32, payload []byte) {
+		_ = client.SendICV6(dst, byte(opt.Channel), payload)
+	}
+
+	// recvCtx bounds the receiver. It ends at the deadline or shortly after the
+	// sender loop finishes (grace period), so a fixed -samples run does not
+	// block for the full -duration waiting for trailing echoes.
+	recvCtx, stopRecv := context.WithCancel(ctx)
+	defer stopRecv()
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for {
-			recvCtx, cancel := context.WithDeadline(ctx, deadline)
-			msg, err := client.RecvICV6(recvCtx)
-			cancel()
-			if err != nil {
-				return
-			}
+		receiverLoop(recvCtx, client, stats, byte(opt.Channel), deadline, echo, func(peer uint32) {
 			mu.Lock()
-			received++
-			bytesIn += int64(len(msg.Payload))
-			pktsIn++
-			seen[msg.SrcPeer] = true
+			seen[peer] = true
 			mu.Unlock()
-			// Echo back so the guest can compute RTT.
-			_ = client.SendICV6(msg.SrcPeer, byte(opt.Channel), msg.Payload)
-		}
+		})
 	}()
 
 	// Sender loop: send numbered samples to every known guest.
@@ -293,29 +471,27 @@ sendLoop:
 			mu.Unlock()
 			for _, dst := range targets {
 				seq++
-				p := samplePayload(opt.PayloadSize, seq)
-				if err := client.SendICV6(dst, byte(opt.Channel), p); err == nil {
-					mu.Lock()
-					sent++
-					mu.Unlock()
+				p := encodeSample(opt.PayloadSize, sampleKindReq, originHost, seq)
+				t0 := time.Now()
+				stats.recordSent(seq, t0)
+				if err := client.SendICV6(dst, byte(opt.Channel), p); err != nil {
+					stats.unrecordSent(seq)
 				}
 			}
-			if opt.Samples > 0 && int(seq) >= opt.Samples*max(1, len(seen)) {
+			if opt.Samples > 0 && int(seq) >= opt.Samples*max(1, len(targets)) {
 				break sendLoop
 			}
 		}
 	}
 
-	// Wait for any remaining echoes briefly, then summarize.
-	mu.Lock()
-	rcv := received
-	snt := sent
-	bytesTotal := bytesIn
-	pktsTotal := pktsIn
-	mu.Unlock()
+	// Grace period so late echoes of the last samples are still matched, then
+	// stop the receiver instead of waiting for the full -duration.
+	time.Sleep(300 * time.Millisecond)
+	stopRecv()
 	wg.Wait()
 
-	s := buildSummary("host", opt.Relay, opt.Channel, opt.PayloadSize, snt, rcv, rtts, bytesTotal, pktsTotal, time.Since(start))
+	snt, rcv, dup, rtts, bytesTotal, pktsTotal := stats.snapshot()
+	s := buildSummary("host", opt.Relay, opt.Channel, opt.PayloadSize, snt, rcv, dup, rtts, bytesTotal, pktsTotal, time.Since(start))
 	emitSummary(opt.Stdout, s, opt.JSON)
 	return 0
 }
@@ -375,35 +551,29 @@ func runGuest(ctx context.Context, opt guestOptions) int {
 	start := time.Now()
 	deadline := start.Add(opt.Duration)
 
-	var mu sync.Mutex
-	rtts := []float64{}
-	received := 0
-	sent := 0
-	var bytesIn, pktsIn int64
+	// Guest is both a responder (echoes host requests) and a sender (mints its
+	// own numbered samples to the host). Matching is by the guest's own
+	// (origin, seq); the host's inbound requests are never counted as echoes.
+	stats := newSampleStats(originGuest)
 
-	// Responder: echo host samples back so the host could measure RTT and
-	// count them as received.
+	echo := func(dst uint32, payload []byte) {
+		_ = client.SendICV6(dst, byte(opt.Channel), payload)
+	}
+
+	// recvCtx bounds the receiver; it ends at the deadline or shortly after the
+	// sender loop finishes (grace period).
+	recvCtx, stopRecv := context.WithCancel(ctx)
+	defer stopRecv()
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for {
-			recvCtx, cancel := context.WithDeadline(ctx, deadline)
-			msg, err := client.RecvICV6(recvCtx)
-			cancel()
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			received++
-			bytesIn += int64(len(msg.Payload))
-			pktsIn++
-			mu.Unlock()
-			_ = client.SendICV6(state.HostPeerID, byte(opt.Channel), msg.Payload)
-		}
+		receiverLoop(recvCtx, client, stats, byte(opt.Channel), deadline, echo, nil)
 	}()
 
-	// Sender: numbered samples to the host; measure RTT on the echo.
+	// Sender: numbered samples to the host; RTT is matched in the receiver loop
+	// when the host's echo for the same (origin, seq) comes back.
 	ticker := time.NewTicker(opt.Interval)
 	defer ticker.Stop()
 	seq := uint32(0)
@@ -417,22 +587,11 @@ sendLoop:
 				break sendLoop
 			}
 			seq++
-			p := samplePayload(opt.PayloadSize, seq)
+			p := encodeSample(opt.PayloadSize, sampleKindReq, originGuest, seq)
 			t0 := time.Now()
-			if err := client.SendICV6(state.HostPeerID, byte(opt.Channel), p); err == nil {
-				mu.Lock()
-				sent++
-				mu.Unlock()
-				// Read the echo (best effort, short deadline) to measure RTT.
-				echoCtx, cancel := context.WithTimeout(ctx, opt.Interval+200*time.Millisecond)
-				if msg, err := client.RecvICV6(echoCtx); err == nil {
-					if len(msg.Payload) >= 4 && bytes.Equal(msg.Payload, p) {
-						mu.Lock()
-						rtts = append(rtts, float64(time.Since(t0).Microseconds())/1000.0)
-						mu.Unlock()
-					}
-				}
-				cancel()
+			stats.recordSent(seq, t0)
+			if err := client.SendICV6(state.HostPeerID, byte(opt.Channel), p); err != nil {
+				stats.unrecordSent(seq)
 			}
 			if opt.Samples > 0 && int(seq) >= opt.Samples {
 				break sendLoop
@@ -440,16 +599,14 @@ sendLoop:
 		}
 	}
 
-	mu.Lock()
-	rcv := received
-	snt := sent
-	rttCopy := append([]float64(nil), rtts...)
-	bytesTotal := bytesIn
-	pktsTotal := pktsIn
-	mu.Unlock()
+	// Grace period so late echoes of the last samples are still matched, then
+	// stop the receiver instead of waiting for the full -duration.
+	time.Sleep(300 * time.Millisecond)
+	stopRecv()
 	wg.Wait()
 
-	s := buildSummary("guest", opt.Relay, opt.Channel, opt.PayloadSize, snt, rcv, rttCopy, bytesTotal, pktsTotal, time.Since(start))
+	snt, rcv, dup, rtts, bytesTotal, pktsTotal := stats.snapshot()
+	s := buildSummary("guest", opt.Relay, opt.Channel, opt.PayloadSize, snt, rcv, dup, rtts, bytesTotal, pktsTotal, time.Since(start))
 	emitSummary(opt.Stdout, s, opt.JSON)
 	return 0
 }
