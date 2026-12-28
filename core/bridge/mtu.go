@@ -35,10 +35,11 @@ const (
 )
 
 var (
-	ErrPayloadTooLarge  = errors.New("ICV6 datagram exceeds 4116-byte maximum; refusing to truncate")
-	ErrBadInnerFrame    = errors.New("malformed Bridge inner frame")
-	ErrFragmentMismatch = errors.New("inconsistent fragment metadata; dropped assembly")
-	ErrFragmentConflict = errors.New("conflicting duplicate fragment payload")
+	ErrPayloadTooLarge     = errors.New("ICV6 datagram exceeds 4116-byte maximum; refusing to truncate")
+	ErrBadInnerFrame       = errors.New("malformed Bridge inner frame")
+	ErrFragmentMismatch    = errors.New("inconsistent fragment metadata; dropped assembly")
+	ErrReassemblyPeerLimit = errors.New("too many pending assemblies for peer")
+	ErrFragmentConflict    = errors.New("conflicting duplicate fragment payload")
 )
 
 func ChannelDisc(discIdx int) byte { return byte(1 + discIdx) }
@@ -153,6 +154,12 @@ func parseInnerFrame(frame []byte) (innerHeader, error) {
 	return h, nil
 }
 
+// ValidateInnerFragment validates an inner frame without retaining its payload.
+func ValidateInnerFragment(frame []byte) error {
+	_, err := parseInnerFrame(frame)
+	return err
+}
+
 type reasmKey struct {
 	peer    uint32
 	session uint32
@@ -185,18 +192,25 @@ type Reassembler struct {
 	mu      sync.Mutex
 	timeout time.Duration
 	maxPend int
+	maxPeer int
 	pending map[reasmKey]*reasmEntry
 	evicted int
 	expired int
 }
 
 func NewReassembler(timeout time.Duration) *Reassembler {
+	return NewReassemblerWithPeerLimit(timeout, 0)
+}
+
+// NewReassemblerWithPeerLimit also limits simultaneous assemblies per source.
+func NewReassemblerWithPeerLimit(timeout time.Duration, perPeer int) *Reassembler {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
 	return &Reassembler{
 		timeout: timeout,
 		maxPend: MaxPendingMessages,
+		maxPeer: perPeer,
 		pending: make(map[reasmKey]*reasmEntry),
 	}
 }
@@ -225,6 +239,17 @@ func (r *Reassembler) AddAt(now time.Time, peerID uint32, frame []byte) (Reassem
 			return ReassemblyResult{}, ErrFragmentMismatch
 		}
 	} else {
+		if r.maxPeer > 0 {
+			count := 0
+			for key := range r.pending {
+				if key.peer == peerID {
+					count++
+				}
+			}
+			if count >= r.maxPeer {
+				return ReassemblyResult{}, ErrReassemblyPeerLimit
+			}
+		}
 		if len(r.pending) >= r.maxPend {
 			// Drop the oldest pending entry rather than growing without bound.
 			var oldestKey reasmKey
@@ -307,4 +332,15 @@ func (r *Reassembler) Pending() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.pending)
+}
+
+// DropPeer removes all partial frames for a source whose association changed.
+func (r *Reassembler) DropPeer(peerID uint32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key := range r.pending {
+		if key.peer == peerID {
+			delete(r.pending, key)
+		}
+	}
 }

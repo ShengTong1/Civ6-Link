@@ -3,6 +3,7 @@ package main
 
 import (
 	"civlink/core/bridge"
+	cloudrelay "civlink/core/relay"
 	"context"
 	"errors"
 	"flag"
@@ -24,6 +25,8 @@ type settings struct {
 	stunBind    string
 	token       uint64
 	showVersion bool
+	cloudMode   string
+	cloud       cloudrelay.ServerConfig
 }
 
 func parseArgs(args []string, envToken string, output io.Writer) (settings, error) {
@@ -33,6 +36,18 @@ func parseArgs(args []string, envToken string, output io.Writer) (settings, erro
 	flags.StringVar(&cfg.relayBind, "relay-bind", fmt.Sprintf("0.0.0.0:%d", bridge.CloudRelayPort), "CVLR UDP IP:port, or off")
 	flags.StringVar(&cfg.stunBind, "stun-bind", "0.0.0.0:3478", "STUN UDP IP:port, or off")
 	token := flags.String("token", "", "nonzero decimal uint64; defaults to CIVLINK_RELAY_TOKEN")
+	flags.StringVar(&cfg.cloudMode, "cloud", "auto", "CVLR v2 plaintext mode: auto, on, or off")
+	flags.IntVar(&cfg.cloud.MaxRooms, "cloud-rooms", 64, "maximum concurrent cloud rooms")
+	flags.IntVar(&cfg.cloud.MaxMembers, "cloud-members", 512, "maximum cloud members including reconnect reservations")
+	flags.IntVar(&cfg.cloud.RoomCapacity, "cloud-room-capacity", 16, "maximum cloud members per room")
+	flags.IntVar(&cfg.cloud.PeerPPS, "cloud-peer-pps", 250, "cloud packets per second per peer per direction")
+	flags.IntVar(&cfg.cloud.PeerBPS, "cloud-peer-bps", 256<<10, "cloud bytes per second per peer per direction")
+	flags.IntVar(&cfg.cloud.RoomPPS, "cloud-room-pps", 4000, "cloud room outgoing packets per second")
+	flags.IntVar(&cfg.cloud.RoomBPS, "cloud-room-bps", 4<<20, "cloud room outgoing bytes per second")
+	flags.DurationVar(&cfg.cloud.RoomTTL, "cloud-room-ttl", 24*time.Hour, "maximum cloud room lifetime")
+	flags.DurationVar(&cfg.cloud.InviteTTL, "cloud-invite-ttl", 4*time.Hour, "cloud invitation lifetime")
+	flags.DurationVar(&cfg.cloud.IdleTimeout, "cloud-idle", 45*time.Second, "cloud association idle timeout")
+	flags.DurationVar(&cfg.cloud.ResumeGrace, "cloud-resume-grace", time.Minute, "cloud member retention after association timeout")
 	flags.BoolVar(&cfg.showVersion, "version", false, "print the version and exit")
 	if err := flags.Parse(args); err != nil {
 		return cfg, err
@@ -73,16 +88,49 @@ func parseArgs(args []string, envToken string, output io.Writer) (settings, erro
 		}
 		cfg.token = n
 	}
+	switch cfg.cloudMode {
+	case "auto", "on", "off":
+	default:
+		return cfg, errors.New("--cloud requires auto, on, or off")
+	}
+	if cfg.relayBind == "off" && cfg.cloudMode == "on" {
+		return cfg, errors.New("--cloud=on requires the relay UDP listener")
+	}
 	return cfg, nil
+}
+
+// applyCloudEnv keeps legacy deployments enabled without a cloud credential.
+func (cfg *settings) applyCloudEnv(value string) error {
+	if cfg.relayBind == "off" || cfg.cloudMode == "off" || cfg.cloudMode == "auto" && value == "" {
+		return nil
+	}
+	key, err := cloudrelay.ParseCredential(value)
+	if err != nil {
+		return errors.New("set CIVLINK_CLOUD_ADMIN to a nonzero 32-byte hex credential")
+	}
+	cfg.cloud.Admin = key
+	return nil
 }
 
 func serve(ctx context.Context, cfg settings, logger *slog.Logger) error {
 	var relay *bridge.RelayServer
 	var stun *bridge.STUNServer
+	var cloud *cloudrelay.Server
 	var relayDone, stunDone <-chan struct{}
 	if cfg.relayBind != "off" {
 		var err error
-		relay, err = bridge.StartRelay(cfg.relayBind, cfg.token)
+		var protocol bridge.UDPProtocol
+		if cfg.cloudMode == "on" && cfg.cloud.Admin == (cloudrelay.Credential{}) {
+			return errors.New("CVLR v2 requires CIVLINK_CLOUD_ADMIN")
+		}
+		if cfg.cloud.Admin != (cloudrelay.Credential{}) && cfg.cloudMode != "off" {
+			cloud, err = cloudrelay.NewServer(cfg.cloud)
+			if err != nil {
+				return err
+			}
+			protocol = cloud
+		}
+		relay, err = bridge.StartRelayWithProtocol(cfg.relayBind, cfg.token, protocol)
 		if err != nil {
 			return fmt.Errorf("listen CVLR: %w", err)
 		}
@@ -106,7 +154,11 @@ func serve(ctx context.Context, cfg settings, logger *slog.Logger) error {
 	if stun != nil {
 		stunAddr = stun.Addr().String()
 	}
-	logger.Info("listening", "version", version, "relay_udp", relayAddr, "stun_udp", stunAddr)
+	cloudMode := "off"
+	if cloud != nil {
+		cloudMode = "plaintext, unencrypted / ??????"
+	}
+	logger.Info("listening", "version", version, "relay_udp", relayAddr, "stun_udp", stunAddr, "cloud_v2", cloudMode)
 
 	logStats := func(message string) {
 		var forwarded, dropped, registered, replies uint64
@@ -116,7 +168,11 @@ func serve(ctx context.Context, cfg settings, logger *slog.Logger) error {
 		if stun != nil {
 			replies = stun.Replies()
 		}
-		logger.Info(message, "relay_forwarded", forwarded, "relay_dropped", dropped, "relay_registrations", registered, "stun_replies", replies)
+		fields := []any{"relay_forwarded", forwarded, "relay_dropped", dropped, "relay_registrations", registered, "stun_replies", replies}
+		if cloud != nil {
+			fields = append(fields, "cloud_v2", cloud.Snapshot())
+		}
+		logger.Info(message, fields...)
 	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -155,6 +211,10 @@ func run() int {
 		return 0
 	}
 
+	if err := cfg.applyCloudEnv(os.Getenv("CIVLINK_CLOUD_ADMIN")); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

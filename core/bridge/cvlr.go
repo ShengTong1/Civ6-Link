@@ -126,6 +126,7 @@ func randomPeerID(room uint32) uint32 {
 // and 45s idle reaping.
 type RelayServer struct {
 	conn      *net.UDPConn
+	protocol  UDPProtocol
 	token     uint64
 	mu        sync.Mutex
 	peers     map[relayKey]*relayPeer
@@ -158,7 +159,7 @@ func StartRelay(bindAddr string, token uint64) (*RelayServer, error) {
 	if token == 0 {
 		return nil, errors.New("relay requires a nonzero token")
 	}
-	return startRelay(bindAddr, token)
+	return startRelay(bindAddr, token, nil)
 }
 
 // LocalRelayServer is the legacy name of RelayServer.
@@ -166,10 +167,24 @@ type LocalRelayServer = RelayServer
 
 // StartLocalRelay preserves the legacy helper's optional token for local tests.
 func StartLocalRelay(bindAddr string, token uint64) (*LocalRelayServer, error) {
-	return startRelay(bindAddr, token)
+	return startRelay(bindAddr, token, nil)
 }
 
-func startRelay(bindAddr string, token uint64) (*RelayServer, error) {
+// UDPProtocol handles a second wire protocol on the relay's UDP socket.
+type UDPProtocol interface {
+	HandleUDP(*net.UDPConn, []byte, *net.UDPAddr, time.Time)
+	TickUDP(*net.UDPConn, time.Time)
+}
+
+// StartRelayWithProtocol serves CVL2 through protocol and CVLR v1 as usual.
+func StartRelayWithProtocol(bindAddr string, token uint64, protocol UDPProtocol) (*RelayServer, error) {
+	if token == 0 {
+		return nil, errors.New("relay requires a nonzero token")
+	}
+	return startRelay(bindAddr, token, protocol)
+}
+
+func startRelay(bindAddr string, token uint64, protocol UDPProtocol) (*RelayServer, error) {
 	c, err := listenServerUDP(bindAddr)
 	if err != nil {
 		return nil, err
@@ -177,10 +192,11 @@ func startRelay(bindAddr string, token uint64) (*RelayServer, error) {
 	_ = c.SetReadBuffer(4 << 20)
 	_ = c.SetWriteBuffer(2 << 20)
 	s := &RelayServer{
-		conn:  c,
-		token: token,
-		peers: make(map[relayKey]*relayPeer),
-		done:  make(chan struct{}),
+		conn:     c,
+		protocol: protocol,
+		token:    token,
+		peers:    make(map[relayKey]*relayPeer),
+		done:     make(chan struct{}),
 	}
 	go s.loop()
 	return s, nil
@@ -217,6 +233,9 @@ func (s *RelayServer) loop() {
 		now := time.Now()
 		if !now.Before(nextReap) {
 			s.reap(now)
+			if s.protocol != nil {
+				s.protocol.TickUDP(s.conn, now)
+			}
 			nextReap = now.Add(relayReapInterval)
 		}
 		if err != nil {
@@ -228,6 +247,10 @@ func (s *RelayServer) loop() {
 			}
 			s.readErr = err
 			return
+		}
+		if s.protocol != nil && n >= 4 && string(buf[:4]) == "CVL2" {
+			s.protocol.HandleUDP(s.conn, buf[:n], from, now)
+			continue
 		}
 		for _, m := range s.handle(buf[:n], from, now) {
 			_, _ = s.conn.WriteToUDP(m.data, m.to)
