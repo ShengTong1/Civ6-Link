@@ -20,7 +20,6 @@ var dim = walk.RGB(72, 93, 111)
 const version = "2.0.3"
 
 type app struct {
-	wan                                                                 wanPanel
 	play                                                                playPanel
 	lan                                                                 lanPanel
 	ctx                                                                 context.Context
@@ -43,79 +42,6 @@ type app struct {
 	latest                                                              []netx.Result
 	checked                                                             time.Time
 	online                                                              *netx.DiagReport
-	sample                                                              func() routeState // test hook for the track guard
-	msg                                                                 string            // last say() text; used when no window exists
-	route                                                               string            // persisted track choice: routeA / routeB
-	home                                                                homePanel
-}
-
-// restoreRoute applies the persisted track choice after widgets exist.
-func (a *app) restoreRoute() {
-	choice := a.routeChoice()
-	if choice != routeA && choice != routeB {
-		choice = routeA
-	}
-	a.route = choice
-	if a.play.routeA != nil && a.play.routeB != nil {
-		a.play.routeA.SetChecked(choice == routeA)
-		a.play.routeB.SetChecked(choice == routeB)
-	}
-	if a.play.routeNote != nil {
-		if choice == routeA {
-			a.play.routeNote.SetText("已选择路线 A（CL2 / 免注入）。启动时会检查路线 B 是否已卸载。")
-		} else {
-			a.play.routeNote.SetText("已选择路线 B（injciv6 注入）。启动时会检查路线 A 是否已停止。")
-		}
-	}
-	a.updateHome()
-}
-
-// setRoute persists the chosen main track and updates the visible state.
-func (a *app) setRoute(choice string) bool {
-	if choice != routeA && choice != routeB {
-		choice = routeA
-	}
-	if choice == routeA && !a.stopBridgeInjection() {
-		a.restoreRoute()
-		return false
-	}
-	a.route = choice
-	if err := writeRoutePref(choice); err != nil {
-		a.say("无法保存联机路线选择：" + err.Error())
-	}
-	a.restoreRoute()
-	return true
-}
-
-// requestRouteA starts the CL2 track: it needs the other track stopped.
-func (a *app) startRouteA() {
-	if !a.setRoute(routeA) || !a.guardRoute(routeA) {
-		return
-	}
-	a.tabs.SetCurrentIndex(tabWAN)
-	a.say("路线 A：请打开组网窗口并连接 CL2。")
-}
-
-func (a *app) startRouteB() {
-	a.setRoute(routeB)
-	if !a.guardRoute(routeB) {
-		return
-	}
-	a.tabs.SetCurrentIndex(tabPlay)
-	if a.play.injectNote != nil {
-		if !ipc.IsAdmin() {
-			a.play.injectNote.SetText(adminHint)
-		} else {
-			a.play.injectNote.SetText("路线 B：先启动游戏并停留在主菜单，再点「注入游戏」。")
-		}
-	}
-}
-
-func (a *app) routeChoice() string {
-	if a.route == "" {
-		a.route = readRoutePref()
-	}
-	return a.route
 }
 
 func heading(t string) Label {
@@ -135,7 +61,6 @@ func readBox(ptr **walk.TextEdit, h int) TextEdit {
 	return TextEdit{AssignTo: ptr, ReadOnly: true, VScroll: true, MinSize: Size{Height: h}, StretchFactor: 1, TextColor: ink}
 }
 func (a *app) say(s string) {
-	a.msg = s
 	if a.footer != nil {
 		a.footer.SetText(s)
 	}
@@ -175,7 +100,7 @@ func Run(demo, smoke bool) error {
 		Background: SolidColorBrush{Color: walk.RGB(242, 246, 249)}, Layout: VBox{Margins: Margins{Left: 16, Right: 16, Top: 12, Bottom: 10}, Spacing: 10},
 		Children: []Widget{
 			bar(Label{Text: "CivLink", Font: Font{Family: "Segoe UI", PointSize: 21, Bold: true}, TextColor: ink}, Label{Text: "2.0.3  /  文明 VI 联机助手", TextColor: teal}, HSpacer{}, Label{AssignTo: &a.game, Text: "本机模式", TextColor: dim}),
-			TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []TabPage{a.homePage(), a.wanPage(), a.playPage(), a.lanPage(), a.joinPage(), a.hostPage(), a.monitorPage(), a.diagnosticsPage(), a.testPage()}},
+			TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []TabPage{a.playPage(), a.lanPage(), a.joinPage(), a.hostPage(), a.monitorPage(), a.diagnosticsPage(), a.testPage()}},
 			Label{AssignTo: &a.footer, Text: "本机处理  ·  不自动上传诊断，不修改游戏或防火墙", TextColor: dim},
 		}}
 	if icon != nil {
@@ -191,12 +116,14 @@ func Run(demo, smoke bool) error {
 	defer a.responder.Stop()
 	defer a.lan.ticket.Reset()
 	defer a.stopLAN()
+	if err := a.tabs.SetCurrentIndex(tabPlay); err != nil {
+		return err
+	}
 	a.ready = true
 	if !smoke {
 		a.play.bridgeToggle.SetChecked(readBridgePref(bridgePrefPath()))
 	}
 	a.updateBridgeControls()
-	a.restoreRoute()
 	a.updatePlay()
 	a.loadLAN()
 	a.refreshAddresses()
@@ -232,7 +159,7 @@ func Run(demo, smoke bool) error {
 		}
 	}()
 	a.mw.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
-		if (a.bridgeEnabled() || a.play.bridgeSession != nil) && !a.stopBridgeInjection() {
+		if !a.stopBridgeInjection() {
 			*canceled = true
 			return
 		}

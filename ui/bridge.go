@@ -53,7 +53,11 @@ func writeBridgePref(path string, enabled bool) error {
 }
 
 func bridgePrefPath() string {
-	return filepath.Join(filepath.Dir(routePrefPath()), "bridge.txt")
+	base, err := os.UserConfigDir()
+	if err != nil {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "CivLink", "bridge.txt")
 }
 
 // bridgeInjection owns the active session or the remaining cleanup steps after
@@ -125,7 +129,7 @@ func startBridgeInjection(ctx context.Context, g inject.Game, tool inject.Tool, 
 		return nil, fmt.Errorf("无法确认当前注入状态：%w", err)
 	}
 	if loaded {
-		return nil, errors.New("游戏已有注入，请先移除注入再启动 Bridge")
+		return nil, errors.New("游戏已有注入，请先点击「移除注入」，再启动 Bridge")
 	}
 	path := inject.ConfigPath(g.Exe)
 	restore, err := captureInjectConfig(path)
@@ -189,7 +193,7 @@ func (a *app) updateBridgeControls() {
 	p.bridgeSettings.SetEnabled(idle)
 	p.injectRole.SetEnabled(idle)
 	p.injectPatch.SetEnabled(idle)
-	p.injectHost.SetEnabled(!on)
+	p.injectHost.SetEnabled(!on && !host && idle)
 	p.bridgeInvite.SetEnabled(on)
 	p.bridgeInvite.SetReadOnly(host || !idle)
 	p.bridgeGenerate.SetEnabled(on && host && idle)

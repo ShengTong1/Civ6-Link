@@ -1,12 +1,5 @@
-// Package bridge implements the M2 scheme-1 out-of-process Bridge for track B
-// (injciv6 / hookdll64.dll). It leaves hookdll64.dll speaking plaintext ICV6 on
-// isolated loopback ports while transporting ICV6 datagrams between Bridges over
-// STUN-assisted UDP hole punching with a CVLR-compatible cloud relay (UDP 34800)
-// as signaling and fallback path.
-//
-// Bridge is strictly opt-in: nothing in this package changes existing track B
-// direct mode or track A unless a caller explicitly starts a Bridge and applies
-// the Bridge DLLConfig presets returned here.
+// Package bridge transports ICV6 datagrams between local injciv6 instances
+// using STUN-assisted UDP hole punching and a CVLR relay.
 package bridge
 
 import (
@@ -33,16 +26,12 @@ const (
 	DefaultDiscPortBase uint16 = 62900
 	DiscoveryPortLast   uint16 = 62999 // 62900..62999 never bound by Bridge
 
-	CloudRelayPort uint16 = 34800 // track B relay / hole-punch coordination
-	CloudCL2Port   uint16 = 34837 // track A CL2 EasyTier hub (untouched)
+	CloudRelayPort uint16 = 34800 // relay and hole-punch coordination
 
 	// CloudRelayPresetAddr is only a preset string constant. New/Start never dial
 	// it implicitly; tests and bridgelab always pass an explicit loopback relay.
 	CloudRelayPresetAddr = "43.155.178.217:34800"
 	CloudRelayDefaultIP  = "43.155.178.217"
-
-	CL2HubIP  = "10.216.73.1"
-	CL2Subnet = "10.216.73.0/24"
 
 	// ICV6 wire limits from native/injciv6/src/overlay_engine.cpp and overlay_proto.h.
 	ICV6MaxPayload   = 4096
@@ -359,27 +348,6 @@ func HostBridgeDLLConfig() DLLConfig {
 		Role:                RoleHost,
 		Mode:                "auto",
 		HostAddress:         "",
-		HostPort:            DefaultGamePort,
-		GamePort:            DefaultGamePort,
-		DiscoveryPortBase:   DefaultDiscPortBase,
-		EnableP2P:           false,
-		EnableEnginePatch:   true,
-		VlanBroadcastFanout: true,
-		MtuClamp1200:        false,
-		LogLevel:            2,
-	}
-}
-
-// VLANBroadcastOverlayDLLConfig is the optional scheme-2 preset for joining a
-// room on the CL2 virtual LAN: mode=vlan_broadcast + enable_p2p=false so only
-// CL2 carries P2P/relay and injciv6 only supplements discovery broadcasts.
-// hostIP may be empty (pure broadcast) or CL2HubIP ("10.216.73.1").
-func VLANBroadcastOverlayDLLConfig(hostIP string) DLLConfig {
-	return DLLConfig{
-		Version:             2,
-		Role:                RoleClient,
-		Mode:                "vlan_broadcast",
-		HostAddress:         hostIP,
 		HostPort:            DefaultGamePort,
 		GamePort:            DefaultGamePort,
 		DiscoveryPortBase:   DefaultDiscPortBase,

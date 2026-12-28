@@ -1,3 +1,5 @@
+归档：早期本机 Go 测试记录（已移除退役模块的结果）。当前验证方式见 TESTING.md。
+
 ?   	civlink	[no test files]
 ?   	civlink/cmd/lancheck	[no test files]
 --- PASS: TestABA (0.00s)
@@ -38,11 +40,4 @@ ok  	civlink/core/netx	6.288s
 ok  	civlink/core/quality	0.858s
 --- PASS: TestDirected (0.21s)
 ok  	civlink/core/sim	1.538s
---- PASS: TestDownloadProxy (0.00s)
---- PASS: TestRPCSelection (0.00s)
---- PASS: TestWindowsHub (5.52s)
---- PASS: TestInvitation (0.00s)
---- PASS: TestCredentialAndFlags (0.00s)
---- PASS: TestPeerStatus (0.00s)
-ok  	civlink/core/wan	7.127s
 ?   	civlink/ui	[no test files]

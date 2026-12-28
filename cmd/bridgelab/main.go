@@ -37,9 +37,8 @@ func main() {
 	}
 	if *printConfig {
 		out := map[string]bridge.DLLConfig{
-			"guest_bridge":     bridge.GuestBridgeDLLConfigForPorts(uint16(*dataPort), uint16(*discPort)),
-			"host_bridge":      bridge.HostBridgeDLLConfig(),
-			"cl2_vlan_overlay": bridge.VLANBroadcastOverlayDLLConfig(bridge.CL2HubIP),
+			"guest_bridge": bridge.GuestBridgeDLLConfigForPorts(uint16(*dataPort), uint16(*discPort)),
+			"host_bridge":  bridge.HostBridgeDLLConfig(),
 		}
 		b, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(b))
@@ -51,7 +50,7 @@ func main() {
 		fatalf("loopback invariant broken")
 	}
 
-	fmt.Println("CivLink M2 B线进程外 Bridge 本机仿真 (loopback only, CVLR + STUN + hole punch, fallback relay)")
+	fmt.Println("CivLink 进程外 Bridge 本机仿真 (loopback only, CVLR + STUN + hole punch, fallback relay)")
 	fmt.Printf("端口规划: 客机 Bridge 数据 127.0.0.x:%d, 发现 %d..%d (与 62056/62057/62900-62999 完全隔离); 本地模拟中继 %s\n",
 		*dataPort, *discPort, *discPort+bridge.ClientDiscPortCount-1, relayBind)
 

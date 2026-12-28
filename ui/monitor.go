@@ -66,7 +66,6 @@ func (a *app) renderMonitor() {
 }
 func (a *app) tick() {
 	a.tickLAN()
-	a.expireWAN()
 	if len(a.latest) > 0 && time.Since(a.checked) >= time.Minute {
 		a.latest = nil
 		a.joinNote.SetText("结果已超过 60 秒，请重新测试")

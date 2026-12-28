@@ -1,8 +1,4 @@
-# CivLink M2：B 线（injciv6）进程外 Bridge（方案 1 原型）
-
-> 分支：`feat/m2-injciv6-bridge`　基线：`feat/m0-m1-dual-track`（`3e71509`，其父为 `main` / tag `v2.0.3-baseline`）
-> 注：`main` 的首次提交 `f413794`（`v2.0.3-baseline`）单独检出时 `ui/route.go` 引用了尚未入库的 M0 辅助符号导致 `go build ./...` 失败；`3e71509` 已补齐该文件，故本分支叠在 `3e71509` 之上，与 M0 分支合并为纯 fast-forward（仅新增 18 个文件，不改任何 M0/M1 文件）。
-> 发现端口补丁位于 `feat/m2-bridge-discovery-patch`，覆盖 `native/injciv6/`、Bridge 配置和本地仿真。客机 DLL 通过配置启用该补丁，桌面端的操作见第 4 节。
+# CivLink 进程外 Bridge（injciv6）
 
 ## 1. 架构与数据流
 
@@ -42,14 +38,14 @@
 | --- | --- | --- | --- |
 | **A. MTU / 截断** | `overlay_engine.cpp:11` `kMaxPayload = 4096`；`overlay_proto.h:58` `kRelayHdrLen = 20`；`CivLink-work/cvlr.rs:19,39-42` `MAX_PAYLOAD = 1376` 且 `encode` 直接切片 `&payload[..1376]` 静默截断；`icv6_config.h:22` `mtu_clamp_1200` 为 `reserved` | 不依赖 `mtu_clamp_1200`；Bridge 内层 1200B 分片 + 重组（单片 ≤1248B，CVLR 帧 ≤1376B）；超限（>4116B）明确拒绝并报错/计数；本地读缓冲 65536B | `TestFragment*`、`TestCVLRCodecNeverTruncates`、`simlab` 的 4096B 载荷(=4116B 报文)逐字节一致断言 + 4117B 拒绝断言 |
 | **B. `hp->ep` 覆盖** | `overlay_engine.cpp:459,487,525-529`：收到 `JOIN_REQ`/`HEARTBEAT`/`DIRECT_DATA` 且 `hp->ep != from` 时直接 `hp->ep = from` 并广播 `PeerTable`；`icv6_util.h:40` `operator!=` 比较 IP+端口；`client_game_receive` 的 `same_addr` 只比 IP | Host Bridge 每个远端 Bridge 客机分配**独立 `127.0.0.1:0` socket**；所有 ICV6 `enable_p2p=false`（双方配置强制），双层 P2P 不打架 | 负面控制测试 `TestHPEPOverwriteTrapNegativeControl` 复现单 socket 下 2 个 VIP 共用一个 `hp->ep` 及跨端口覆盖；正面 `simlab` 验证 3 客机 3 个不同 `hp->ep`、0 次覆盖、6 个有向客机组合 + 12 个房主↔客机有向组合零串包、广播各收 1 份 |
-| **C/D. 端口隔离** | `fkhook.cpp:492-495` DLL 接管 `game_port`（默认 62056）和 `discovery_port_base..+99`（默认 62900..62999）；`CivLink-work` 曾在 62057 冲突 | 客机 Bridge 只用 `46300` 与 `46301..46304`（可配置但 `ValidateGuestBridgePorts` 强制拒绝 62056/62057/62900-62999 及内部重叠）；Host Bridge 每客机 socket 用 `127.0.0.1:0`（内核分配临时端口，Windows 动态端口段远离上述端口）；Bridge 自身 `PeerID` 不占用 34837（A 线 CL2 用） | `TestGuestBridgePortIsolationRules`、`simlab` 端口隔离断言（本机仿真为模拟 3 台独立 PC，客机 Bridge 分别绑 `127.0.0.1`、`127.0.0.2`、`127.0.0.3` 上的同一组端口 46300/46301..46304） |
+| **C/D. 端口隔离** | `fkhook.cpp:492-495` DLL 接管 `game_port`（默认 62056）和 `discovery_port_base..+99`（默认 62900..62999）；`CivLink-work` 曾在 62057 冲突 | 客机 Bridge 只用 `46300` 与 `46301..46304`（可配置但 `ValidateGuestBridgePorts` 强制拒绝 62056/62057/62900-62999 及内部重叠）；Host Bridge 每客机 socket 用 `127.0.0.1:0`（内核分配临时端口，Windows 动态端口段远离上述端口） | `TestGuestBridgePortIsolationRules`、`simlab` 端口隔离断言（本机仿真为模拟 3 台独立 PC，客机 Bridge 分别绑 `127.0.0.1`、`127.0.0.2`、`127.0.0.3` 上的同一组端口 46300/46301..46304） |
 
 ## 3. Bridge 模式下的房间发现（方案 A）
 
 - `discovery_port_base` 仍为游戏发现端口基址（默认 `62900`），DLL 使用它识别 `62900..62999` 的游戏广播。客机 DLL 的 `bridge_discovery_base` 默认缺失或为 `0`，此时沿用原有目的端口、原始发现包回退和广播扇出。重载 JSON 时删除该字段即可关闭 Bridge 发现路由。
 - 客机在 `bridge_discovery_base` 非零时取 `idx = to.port - discovery_port_base`。对于索引 `0..3`，DLL 只向配置的本地 Bridge 地址发送 `MSG_DISCOVER_REQ`，目的端口为 `bridge_discovery_base + idx`。Guest Bridge 使用通道 `1 + idx`，Host Bridge 按同一索引转到 `HostDiscTargets[idx]`（默认 `62900 + idx`）。
 - 房主 DLL 从收到请求的发现端口向 Host Bridge 的每客机套接字发出 `MSG_DISCOVER_RESP`。Guest Bridge 从原发现通道回送给客机 DLL。客机 DLL 把来源端口还原成游戏发现端口，并使用本地 Bridge 的 `host_port` 作为选中该房间后的加入端口。应答载荷里的游戏端口仍由房主 DLL 按 ICV6 协议填写。
-- 默认客机预设使用 `GuestBridgeDLLConfig(dataPort)`。自定义端口时用 `GuestBridgeDLLConfigForPorts(dataPort, discBase)`，两个参数须与 Guest Bridge 的 `DataPort` 和 `DiscPortBase` 一致。房主预设和 CL2 预设省略 `bridge_discovery_base`。
+- 默认客机预设使用 `GuestBridgeDLLConfig(dataPort)`。自定义端口时用 `GuestBridgeDLLConfigForPorts(dataPort, discBase)`，两个参数须与 Guest Bridge 的 `DataPort` 和 `DiscPortBase` 一致。房主预设省略 `bridge_discovery_base`。
 
 ## 4. 端口与配置规划
 
@@ -59,22 +55,20 @@
 | 客机 Bridge 发现口（面向本机 DLL） | `127.0.0.1:46301..46304`（4 口） | 客机 DLL 配置 `bridge_discovery_base=46301` |
 | 房主 Bridge 每客机回环源端口 | `127.0.0.1:0`（每客机独立） | 对应 DLL 的 `hp->ep` |
 | 房主游戏/发现目标（DLL 侧） | `127.0.0.1:62056` / `62900..62903` | 生产默认；测试由模拟器注入临时端口 |
-| B 线云端 Bridge 中继/信令 | **`UDP 34800`** | 与 A 线 EasyTier `UDP 34837` 隔离 |
-| A 线 CL2 EasyTier | `UDP 34837`（RPC 34838） | 本原型不触碰 |
+| CVLR 中继和打洞信令 | **`UDP 34800`** | 允许参与联机的客户端访问 |
+| STUN 映射查询 | `UDP 3478` | 在使用自建 STUN 时放行，可独立部署 |
 
 ### 可选开关与回滚
 
-1. 在「开始联机」的路线 B 注入区勾选「经云端 Bridge 中继/辅助打洞（实验性）」。首次默认关闭。原有开关偏好保存在 `bridge.txt`。关闭时继续使用原直连配置，房主地址和 `enable_p2p=true` 按原流程写入。
+1. 在「开始联机」勾选「使用 Bridge 中继及辅助打洞」。首次默认关闭。原有开关偏好保存在 `bridge.txt`。关闭时继续使用原直连配置，房主地址和 `enable_p2p=true` 按原流程写入。
 2. 房主打开「中继设置」，填写中继的公网 `host:port`（IPv6 用 `[地址]:端口`），把服务端 `CIVLINK_RELAY_TOKEN=` 后的非零十进制数粘贴到 token 密码框。自建 STUN 通常填同一公网地址加 `:3478`。最多可填 8 个 STUN 地址，用逗号或空格分隔，留空会跳过 STUN 查询。点击「保存」后写入 `%LOCALAPPDATA%\CivLink\bridge.json`。该本机文件以明文保存 token，请勿分享。点击「恢复默认」会保存预设中继 `43.155.178.217:34800`、STUN `stun.l.google.com:19302` 和空 token。
 3. 房主选择「房主」，点击「生成邀请」和「复制邀请」，把完整的 `CLB2-` 邀请私发给可信玩家。客机选择「客机」并粘贴邀请。邀请携带随机房间号、中继地址、服务端 token 和 STUN 列表。客机当前会话直接使用邀请中的设置。邀请输入框遮蔽内容，关闭窗口后需重新生成或粘贴。旧版 `CLB1-` 邀请需要由更新后的房主重新生成。
 4. 双方使用包含已校验注入组件的发行构建并以管理员身份运行 CivLink，启动游戏并停在主菜单，再点「注入游戏」。如已启用普通注入，先点「移除注入」。Bridge 通过邀请指定的中继注册，并通过邀请指定的 STUN 尝试获取映射地址。注册超时请核对 UDP 地址、端口及 token。注册成功后写入对应 DLL 回环预设并启动注入。
-5. 结束时点「移除注入」、取消勾选、切到路线 A 或正常关闭 CivLink。应用先关闭 Bridge，再卸载 DLL，最后按原字节还原写入前的 `injciv6-config.json`。如果原本没有该文件，则清理本次创建的配置。清理报错时可用「移除注入」重试。要恢复直连，取消勾选后按原方式重新注入。正常退出会停止当前会话并保留开关偏好。
+5. 结束时点「移除注入」、取消勾选或正常关闭 CivLink。应用先关闭 Bridge，再卸载 DLL，最后按原字节还原写入前的 `injciv6-config.json`。如果原本没有该文件，则清理本次创建的配置。清理报错时可用「移除注入」重试。要恢复直连，取消勾选后按原方式重新注入。正常退出会停止当前会话并保留开关偏好。
 
 房间号用于分流，同一服务器上的所有房间共享注册 token。邀请是可解码的凭据，请只发给信任的玩家。换服务器时应使用该服务器独立的 token，更新中继及 STUN 地址后重新生成邀请。部署和轮换说明见 [服务端部署](SERVER_DEPLOY.md)。
 
-本地验证覆盖离线单测、固定 token 的生产中继实现与 STUN 的回环测试、桌面冒烟和本地回环仿真。跨公网使用、云端实测、正式 Zig 打包和实际文明 VI 进程验证待做。原配置副本存于内存，强制结束应用时无法自动还原。
-
-方案 2（CL2 虚拟网内叠加广播补全）的 `bridge.VLANBroadcastOverlayDLLConfig(hostIP)` 仍可构造 `mode="vlan_broadcast"` 的快捷配置。桌面 Bridge 开关使用方案 1。
+本地验证覆盖离线单测、固定 token 的生产中继实现与 STUN 的回环测试、桌面冒烟和本地回环仿真。公网验证范围及复测方法见 [跨公网复测](CROSS_PUBLIC_LAB.md)。实际文明 VI 进程与两台真机的游戏对局仍待验证。原配置副本存于内存，强制结束应用时无法自动还原。
 
 ## 5. 本地验证命令
 
@@ -92,7 +86,7 @@ go run ./cmd/bridgelab -mode both -rounds 3 -local-relay-port 34800  # 仅绑本
 go run ./cmd/bridgelab -print-config -data-port 46310 -disc-port 46320
 ```
 
-`bridgelab` 只做回环模拟，不连接云服务器、不注入游戏进程、不需要管理员权限、不开 Wintun。
+`bridgelab` 只做回环模拟，不连接云服务器、不注入游戏进程、不需要管理员权限。
 
 原生回归测试 `native/injciv6/tests/bridge_discovery.cpp` 使用内存中的 `EngineIO`，覆盖直连目的端口和原始回退、默认与自定义 Bridge 索引映射、房主应答和客机加入端口。可在仓库根目录用打包脚本使用的 Zig 工具链运行。
 

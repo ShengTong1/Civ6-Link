@@ -67,16 +67,6 @@ func TestBridgeDLLPresetsAndJSONSchema(t *testing.T) {
 	if strings.Contains(string(js), "bridge_discovery_base") {
 		t.Fatalf("host JSON should omit the guest discovery field: %s", js)
 	}
-
-	for _, hostIP := range []string{"", CL2HubIP} {
-		v := VLANBroadcastOverlayDLLConfig(hostIP)
-		if v.Mode != "vlan_broadcast" || v.EnableP2P || v.HostAddress != hostIP || v.BridgeDiscoveryBase != 0 {
-			t.Fatalf("vlan overlay preset mismatch: %+v", v)
-		}
-		if err := v.Validate(); err != nil {
-			t.Fatal(err)
-		}
-	}
 }
 
 func TestDLLBridgeDiscoveryValidation(t *testing.T) {
@@ -98,8 +88,8 @@ func TestDLLBridgeDiscoveryValidation(t *testing.T) {
 }
 
 func TestBridgeConfigSafetyDefaults(t *testing.T) {
-	if CloudRelayPort != 34800 || CloudCL2Port != 34837 || CloudRelayPort == CloudCL2Port {
-		t.Fatal("port separation constants wrong")
+	if CloudRelayPort != 34800 {
+		t.Fatal("cloud relay port constant wrong")
 	}
 	if CloudRelayPresetAddr != "43.155.178.217:34800" {
 		t.Fatal("cloud relay preset constant wrong")

@@ -192,12 +192,8 @@ func TestBridgeConfigRollback(t *testing.T) {
 	}
 }
 
-func TestBridgeRouteSwitchStopsInOrderAndRetries(t *testing.T) {
-	old := routePrefPathVar
-	routePrefPathVar = filepath.Join(t.TempDir(), "route.txt")
-	t.Cleanup(func() { routePrefPathVar = old })
-	a := &app{ctx: context.Background(), route: routeB}
-	a.sample = func() routeState { return routeState{} }
+func TestBridgeCleanupStopsInOrderAndRetries(t *testing.T) {
+	a := &app{ctx: context.Background()}
 	var steps []string
 	fail := true
 	a.play.bridgeSession = &bridgeInjection{
@@ -213,19 +209,19 @@ func TestBridgeRouteSwitchStopsInOrderAndRetries(t *testing.T) {
 	}
 
 	a.play.injecting = true
-	if a.setRoute(routeA) || a.guardRoute(routeA) || len(steps) != 0 {
-		t.Fatal("route A allowed or cleanup attempted during Bridge startup")
+	if a.stopBridgeInjection() || len(steps) != 0 {
+		t.Fatal("cleanup allowed or attempted during Bridge startup")
 	}
 	a.play.injecting = false
-	if a.guardRoute(routeA) || a.setRoute(routeA) || a.route != routeB {
-		t.Fatal("route A allowed with pending Bridge cleanup")
+	if a.stopBridgeInjection() || a.play.bridgeSession == nil {
+		t.Fatal("session cleared with pending Bridge cleanup")
 	}
 	if !reflect.DeepEqual(steps, []string{"close", "unload"}) {
 		t.Fatalf("steps after failure = %v", steps)
 	}
 	fail = false
-	if !a.setRoute(routeA) || a.route != routeA || !a.guardRoute(routeA) {
-		t.Fatal("route A blocked after successful cleanup")
+	if !a.stopBridgeInjection() || a.play.bridgeSession != nil {
+		t.Fatal("session remained after successful cleanup")
 	}
 	if !reflect.DeepEqual(steps, []string{"close", "unload", "unload", "restore"}) {
 		t.Fatalf("steps after retry = %v", steps)
