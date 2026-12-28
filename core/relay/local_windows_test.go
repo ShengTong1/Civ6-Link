@@ -7,7 +7,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -267,6 +269,246 @@ func TestLocalTransportRejectsBadFrame(t *testing.T) {
 	var n uint32
 	_ = windows.WriteFile(client.h, raw, &n, nil)
 	waitFor(t, func() bool { return tr.Stats().InvalidFrames >= 1 })
+}
+
+// closeWithin asserts that Close returns before deadline and returns a nil
+// error. A hang here is the regression this file guards against: Close used to
+// block forever inside CloseHandle while the accept thread sat in a
+// synchronous ConnectNamedPipe.
+func closeWithin(t *testing.T, tr *LocalTransport, deadline time.Duration) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- tr.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	case <-time.After(deadline):
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("Close did not return within %v; goroutines:\n%s", deadline, buf[:n])
+	}
+}
+
+// TestLocalTransportCloseAfterConnect mirrors the ui/TestCloudConfigFromTransport
+// pattern from the integration regression: open a transport, let a client
+// connect (no Hello), and close immediately. Repeated because the original hang
+// was intermittent. It also sends a few lifecycle-inspection calls in between,
+// like the UI does.
+func TestLocalTransportCloseAfterConnect(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		params, err := NewSessionParams(uint64(i+200), uint32(os.Getpid()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := OpenLocalTransport(LocalTransportConfig{GamePID: uint32(os.Getpid()), Params: params})
+		if err != nil {
+			t.Fatalf("open transport: %v", err)
+		}
+		client := dialPipe(t, params.Pipe)
+		_ = tr.Params()
+		_ = tr.PipeName()
+		_ = tr.Stats()
+		closeWithin(t, tr, 2*time.Second)
+		client.close()
+	}
+}
+
+// TestLocalTransportCloseWithoutClient is the exact regression found by the
+// integration pass: a freshly opened transport with no DLL client connected
+// must close promptly instead of hanging in the accept wait.
+func TestLocalTransportCloseWithoutClient(t *testing.T) {
+	for i := 0; i < 25; i++ {
+		params, err := NewSessionParams(uint64(i+10), uint32(os.Getpid()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := OpenLocalTransport(LocalTransportConfig{GamePID: uint32(os.Getpid()), Params: params})
+		if err != nil {
+			t.Fatalf("open transport: %v", err)
+		}
+		closeWithin(t, tr, 2*time.Second)
+		if s := tr.Stats(); s.Connected {
+			t.Fatalf("unexpected connected state: %+v", s)
+		}
+	}
+}
+
+// TestLocalTransportCloseImmediately closes the transport as soon as it is
+// created, racing the accept goroutine's startup. It exercises the window
+// where the overlapped connect may not have been posted yet.
+func TestLocalTransportCloseImmediately(t *testing.T) {
+	for i := 0; i < 25; i++ {
+		params, err := NewSessionParams(uint64(i+40), uint32(os.Getpid()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := OpenLocalTransport(LocalTransportConfig{GamePID: uint32(os.Getpid()), Params: params})
+		if err != nil {
+			t.Fatalf("open transport: %v", err)
+		}
+		closeWithin(t, tr, 2*time.Second)
+	}
+}
+
+// TestLocalTransportCloseMidConnect closes while a client is connected but has
+// not sent Hello, so the server reader is blocked waiting for the handshake
+// frame. Close must abort that read.
+func TestLocalTransportCloseMidConnect(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		tr := openTestTransport(t, uint64(i+60))
+		params := tr.Params()
+		client := dialPipe(t, params.Pipe)
+		// Give the accept loop time to validate the PID and enter the Hello read.
+		time.Sleep(30 * time.Millisecond)
+		recvErr := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := tr.Recv(ctx)
+			recvErr <- err
+		}()
+		closeWithin(t, tr, 2*time.Second)
+		select {
+		case err := <-recvErr:
+			if !errors.Is(err, ErrClosed) {
+				t.Fatalf("Recv after close: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Recv did not unblock after Close")
+		}
+		// Closing the client must not hang either.
+		client.close()
+	}
+}
+
+// TestLocalTransportCloseWhileServing closes a fully established session with
+// both loops running and confirms the session-ended bookkeeping ran.
+func TestLocalTransportCloseWhileServing(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		tr := openTestTransport(t, uint64(i+70))
+		params := tr.Params()
+		client := dialPipe(t, params.Pipe)
+		client.send(t, ICRLFrame{Kind: ICRLHello, Generation: params.Generation, Payload: params.Nonce[:]})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := tr.WaitReady(ctx); err != nil {
+			cancel()
+			t.Fatalf("wait ready: %v", err)
+		}
+		cancel()
+		closeWithin(t, tr, 2*time.Second)
+		if s := tr.Stats(); s.Connected {
+			t.Fatalf("still connected after Close: %+v", s)
+		}
+		if s := tr.Stats(); s.Disconnects == 0 {
+			t.Fatalf("disconnect not recorded: %+v", s)
+		}
+		client.close()
+	}
+}
+
+// TestLocalTransportCloseRepeated covers repeated and concurrent Close calls
+// racing the accept goroutine. Every call must return nil, promptly.
+func TestLocalTransportCloseRepeated(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		params, err := NewSessionParams(uint64(i+80), uint32(os.Getpid()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := OpenLocalTransport(LocalTransportConfig{GamePID: uint32(os.Getpid()), Params: params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const closers = 8
+		var bad atomic.Int32
+		var wg sync.WaitGroup
+		wg.Add(closers)
+		for c := 0; c < closers; c++ {
+			go func() {
+				defer wg.Done()
+				if err := tr.Close(); err != nil {
+					bad.Add(1)
+				}
+			}()
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("concurrent Close calls did not all return")
+		}
+		if bad.Load() != 0 {
+			t.Fatalf("%d concurrent Close calls returned an error", bad.Load())
+		}
+		// Idempotent afterwards.
+		if err := tr.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+		if err := tr.Send(ICRLFrame{Kind: ICRLData, Channel: 0, Payload: []byte{1}}); !errors.Is(err, ErrClosed) {
+			t.Fatalf("Send after Close: %v", err)
+		}
+	}
+}
+
+// TestLocalTransportCloseReleasesPipeName verifies the pipe name can be re-used
+// by a new session once the previous transport is closed, i.e. the handles were
+// really released.
+func TestLocalTransportCloseReleasesPipeName(t *testing.T) {
+	var params SessionParams
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		params, err = NewSessionParams(uint64(90+attempt), uint32(os.Getpid()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := OpenLocalTransport(LocalTransportConfig{GamePID: uint32(os.Getpid()), Params: params})
+		if err != nil {
+			t.Fatalf("open transport: %v", err)
+		}
+		closeWithin(t, tr, 2*time.Second)
+	}
+	// Re-create the same pipe name: it must succeed after the close.
+	tr, err := OpenLocalTransport(LocalTransportConfig{GamePID: uint32(os.Getpid()), Params: params})
+	if err != nil {
+		t.Fatalf("re-open same pipe name after close: %v", err)
+	}
+	client := dialPipe(t, params.Pipe)
+	defer client.close()
+	client.send(t, ICRLFrame{Kind: ICRLHello, Generation: params.Generation, Payload: params.Nonce[:]})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := tr.WaitReady(ctx); err != nil {
+		t.Fatalf("wait ready after re-open: %v", err)
+	}
+	closeWithin(t, tr, 2*time.Second)
+}
+
+// TestLocalTransportCloseWithoutClientNoGoroutineLeak closes many
+// never-connected transports and checks the accept goroutines actually exit, so
+// the UI-level regression (thousands of tests in one process) cannot accumulate
+// stuck goroutines or thread handles.
+func TestLocalTransportCloseWithoutClientNoGoroutineLeak(t *testing.T) {
+	base := runtime.NumGoroutine()
+	for i := 0; i < 100; i++ {
+		params, err := NewSessionParams(uint64(i+100), uint32(os.Getpid()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := OpenLocalTransport(LocalTransportConfig{GamePID: uint32(os.Getpid()), Params: params})
+		if err != nil {
+			t.Fatalf("open transport: %v", err)
+		}
+		closeWithin(t, tr, 2*time.Second)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for runtime.NumGoroutine() > base+4 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > base+4 {
+		t.Fatalf("goroutines leaked: before=%d after=%d", base, n)
+	}
 }
 
 var _ = errors.Is
