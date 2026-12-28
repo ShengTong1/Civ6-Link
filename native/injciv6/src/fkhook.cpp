@@ -29,6 +29,7 @@
 #include "nic_policy.h"
 #include "overlay_engine.h"
 #include "platform.h"
+#include "relay_transport.h"
 
 #include <algorithm>
 #include <atomic>
@@ -116,6 +117,16 @@ static std::unordered_map<SOCKET, bool> g_nonblock;
 static std::atomic<int> g_nb_count{0};
 
 static OverlayEngine *g_engine = NULL;
+static std::atomic<bool> g_cloud{false};
+// Owned by the runtime, so pipe shutdown never runs under the DLL loader lock.
+static RelayTransport *g_relay = nullptr;
+static SRWLOCK g_relay_dispatch_lock = SRWLOCK_INIT;
+static RelayConfig g_active_relay;
+static int g_active_relay_role = 0;
+static uint64_t g_relay_generation = 0;
+static bool g_relay_started = false;
+static uint16_t g_active_relay_disc_base = 0;
+static std::atomic<int> g_cloud_state{ICV6_DLL_INIT};
 
 /* config / status (g_cfg_cs) */
 static CritSec g_cfg_cs;
@@ -283,6 +294,14 @@ public:
     bool send_real(int chan, const Endpoint &to, const uint8_t *data, int len) override {
         MSPtr ms = lookup_chan(chan);
         if (!ms || ms->closed) return false;
+        if (g_cloud) {
+            if (!to.is_relay()) return false;
+            const int index = static_cast<int>(to.port) - g_disc_base.load();
+            if (ms->kind != CHAN_GAME && (index < 0 || index >= kBridgeDiscoveryPortCount)) return false;
+            const uint8_t channel = ms->kind == CHAN_GAME ? 0 : static_cast<uint8_t>(index + 1);
+            return g_relay->send(to.relay_peer_id, channel, data, len);
+        }
+        if (to.is_relay()) return false;
         SOCKET sock = INVALID_SOCKET;
         if (to.family == 1) {
             sock = ms->s;
@@ -334,6 +353,20 @@ public:
     }
 
     uint64_t rand64() override { return secure_rand64(); }
+
+    void discard_virtual(Vip vip) override {
+        SrwShared registry(&g_reg_lock);
+        for (const auto &entry : g_by_chan) {
+            const MSPtr &ms = entry.second;
+            CsGuard queue(ms->qcs);
+            auto first = std::remove_if(ms->q.begin(), ms->q.end(), [vip](const Datagram &d) {
+                const Vip from = d.from.v4_u32();
+                return vip ? from == vip : vip_in_net(from) || disc_in_net(from);
+            });
+            ms->q.erase(first, ms->q.end());
+            if (ms->q.empty() && !ms->closed) ResetEvent(ms->ev);
+        }
+    }
 };
 
 static HookIO g_io;
@@ -345,7 +378,7 @@ static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
     if (existing) return existing;
     /* Pinned policy that failed to resolve: stop the managed channel entirely
      * rather than sending on an arbitrary adapter. */
-    if (nic_pinned_failed()) {
+    if (!g_cloud && nic_pinned_failed()) {
         ResolvedNIC dummy;
         (void)dummy;
         LOGE("hook: NIC pinned policy unresolved, not managing socket %llu (port %u)",
@@ -359,7 +392,7 @@ static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
     disable_connreset(s);
     /* Apply the pinned NIC to the game socket before use. */
     ResolvedNIC nic;
-    if (nic_pinned_active(nic)) {
+    if (!g_cloud && nic_pinned_active(nic)) {
         std::string err;
         if (!ConfigureManagedSocket(s, 4, nic, err)) {
             LOGE("hook: configure game socket %llu for pinned NIC failed: %s", (unsigned long long)s, err.c_str());
@@ -367,7 +400,7 @@ static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
             return MSPtr();
         }
     }
-    if (kind == CHAN_GAME || kind == CHAN_LOBBY_HOST) {
+    if (!g_cloud && (kind == CHAN_GAME || kind == CHAN_LOBBY_HOST)) {
         SOCKET s6 = create_companion_v6(port, kind == CHAN_GAME && g_role.load() == ICV6_ROLE_CLIENT);
         if (s6 == INVALID_SOCKET)
             LOGE("hook: IPv6 companion for port %u unavailable (error %d), IPv6 peers cannot reach this socket", port,
@@ -426,12 +459,13 @@ static void unregister_socket(const MSPtr &ms) {
 static bool looks_like_discovery(const Endpoint &to, const uint8_t *data, int len) {
     uint16_t base = g_disc_base.load();
     return len >= 4 && memcmp(data, kLobbyReq, 4) == 0 && to.port >= base && to.port <= base + 99 &&
-           is_limited_broadcast(to);
+           (g_cloud || is_limited_broadcast(to));
 }
 
 /* Returns true when the overlay took the datagram (caller reports success). */
 static bool route_send(SOCKET s, const sockaddr *to, int tolen, const uint8_t *data, int len) {
-    if (!to || tolen < (int)sizeof(sockaddr_in) || to->sa_family != AF_INET) return false;
+    if (!to || tolen < (int)sizeof(sockaddr_in)) return false;
+    if (to->sa_family != AF_INET) return g_cloud && lookup_sock(s) != nullptr;
     ErrorPreserver ep;
     Endpoint dst = Endpoint::from_sockaddr(to, tolen);
     MSPtr ms = lookup_sock(s);
@@ -446,9 +480,9 @@ static bool route_send(SOCKET s, const sockaddr *to, int tolen, const uint8_t *d
         }
         if (!looks_like_discovery(dst, data, len) || !is_udp(s)) return false;
         uint16_t port = ensure_bound(s);
-        if (!port) return false;
+        if (!port) return g_cloud;
         ms = register_socket(s, CHAN_LOBBY_CLIENT, port);
-        if (!ms) return false;
+        if (!ms) return g_cloud;
     }
     SendResult r = g_engine->on_game_send(ms->chan, dst, data, len, now_ms());
     return r != SR_PASSTHROUGH;
@@ -563,7 +597,10 @@ static int WINAPI d_bind(SOCKET s, const sockaddr *addr, int addrlen) {
     uint16_t gp = g_game_port.load(), db = g_disc_base.load();
     bool game = port == gp;
     bool lobby = port >= db && port <= db + 99;
-    if ((game || lobby) && is_udp(s)) register_socket(s, game ? CHAN_GAME : CHAN_LOBBY_HOST, port);
+    if ((game || lobby) && is_udp(s)) {
+        const ChanKind lobby_kind = g_cloud && g_role.load() == ICV6_ROLE_CLIENT ? CHAN_LOBBY_CLIENT : CHAN_LOBBY_HOST;
+        register_socket(s, game ? CHAN_GAME : lobby_kind, port);
+    }
     return r;
 }
 
@@ -574,7 +611,7 @@ static int WINAPI d_sendto(SOCKET s, const char *buf, int len, int flags, const 
      * policy (e.g. native broadcast), otherwise it would bypass the pin. */
     if (g_hooks_on && buf && len >= 0 && to && tolen >= (int)sizeof(sockaddr_in) && lookup_sock(s)) {
         ResolvedNIC nic;
-        if (nic_pinned_active(nic)) {
+        if (!g_cloud && nic_pinned_active(nic)) {
             int r = nic_send(s, 4, to, tolen, (const uint8_t *)buf, len);
             if (r != SOCKET_ERROR) return len;
             return SOCKET_ERROR;
@@ -586,15 +623,25 @@ static int WINAPI d_sendto(SOCKET s, const char *buf, int len, int flags, const 
 static int WINAPI d_wsasendto(SOCKET s, LPWSABUF bufs, DWORD nbufs, LPDWORD sent, DWORD flags, const sockaddr *to,
                               int tolen, LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE routine) {
     InflightGuard ig;
-    if (!g_hooks_on || !to || tolen < (int)sizeof(sockaddr_in) || to->sa_family != AF_INET || (!bufs && nbufs))
+    if (!g_hooks_on || !to || tolen < (int)sizeof(sockaddr_in) || (!bufs && nbufs))
+        return o_wsasendto(s, bufs, nbufs, sent, flags, to, tolen, ov, routine);
+    if (to->sa_family != AF_INET && !(g_cloud && lookup_sock(s)))
         return o_wsasendto(s, bufs, nbufs, sent, flags, to, tolen, ov, routine);
     Endpoint dst = Endpoint::from_sockaddr(to, tolen);
     uint32_t a = dst.v4_u32();
-    bool candidate = vip_in_net(a) || disc_in_net(a) || is_limited_broadcast(dst) || lookup_sock(s);
+    const uint16_t base = g_disc_base.load();
+    bool candidate = vip_in_net(a) || disc_in_net(a) || is_limited_broadcast(dst) ||
+                     (g_cloud && dst.port >= base && dst.port <= base + 99) || lookup_sock(s);
     if (!candidate) return o_wsasendto(s, bufs, nbufs, sent, flags, to, tolen, ov, routine);
     size_t total = 0;
     for (DWORD i = 0; i < nbufs; i++) total += bufs[i].len;
-    if (total > 65507) return o_wsasendto(s, bufs, nbufs, sent, flags, to, tolen, ov, routine);
+    if (total > 65507) {
+        if (g_cloud && lookup_sock(s)) {
+            WSASetLastError(WSAEMSGSIZE);
+            return SOCKET_ERROR;
+        }
+        return o_wsasendto(s, bufs, nbufs, sent, flags, to, tolen, ov, routine);
+    }
     uint8_t stackbuf[2048];
     std::vector<uint8_t> heap;
     uint8_t *flat = stackbuf;
@@ -615,7 +662,7 @@ static int WINAPI d_wsasendto(SOCKET s, LPWSABUF bufs, DWORD nbufs, LPDWORD sent
     /* Passthrough on a managed socket under a pinned NIC must honor the policy. */
     if (lookup_sock(s)) {
         ResolvedNIC nic;
-        if (nic_pinned_active(nic)) {
+        if (!g_cloud && nic_pinned_active(nic)) {
             int r = nic_send(s, 4, to, tolen, flat, (int)total);
             if (r != SOCKET_ERROR) {
                 if (sent) *sent = (DWORD)total;
@@ -1016,6 +1063,7 @@ static EngineConfig make_engine_config(const Config &c, const std::vector<Endpoi
     EngineConfig e;
     e.role = c.role;
     e.mode = c.mode;
+    e.cloud = c.cloud;
     e.enable_p2p = c.enable_p2p;
     e.fanout = c.vlan_broadcast_fanout;
     e.host_port = c.host_port;
@@ -1048,13 +1096,25 @@ static void reload_config(bool is_reload) {
     }
     std::string err;
     ConfigSource src = load_config(c, err);
-    bool cfg_err = !err.empty();
-    if (cfg_err) LOGE("config: %s (keeping previous settings)", err.c_str());
+    const bool was_cloud = g_cloud.load();
+    if (was_cloud && !c.cloud) {
+        c.cloud = true;
+        c.relay = {};
+        err = "Switching from cloud to local requires restarting the injected session";
+    }
+    if (c.cloud || (!is_reload && src == CFG_JSON && !err.empty())) {
+        c.cloud = true;
+        c.enable_p2p = false;
+        c.vlan_broadcast_fanout = false;
+        c.bridge_discovery_base = 0;
+        g_cloud = true;
+    }
+    if (!err.empty()) LOGE("config: %s", err.c_str());
 
     std::vector<Endpoint> hosts;
     std::string rerr;
     bool is_name = false;
-    bool rok = resolve_host(c, hosts, rerr, is_name);
+    bool rok = c.cloud || resolve_host(c, hosts, rerr, is_name);
     if (!rok) LOGE("config: %s", rerr.c_str());
 
     /* Resolve the NIC policy. auto -> no constraint. pinned -> strict; a
@@ -1063,7 +1123,7 @@ static void reload_config(bool is_reload) {
     ResolvedNIC resolved;
     bool nic_pinned = false, nic_failed = false;
     std::string nic_err;
-    if (nic_pol.mode == NIC_PINNED) {
+    if (!c.cloud && nic_pol.mode == NIC_PINNED) {
         resolved = ResolvePinnedNIC(nic_pol);
         if (resolved.valid) {
             nic_pinned = true;
@@ -1080,7 +1140,42 @@ static void reload_config(bool is_reload) {
         CsGuard g(g_cfg_cs);
         bcast = g_ecfg.bcast_v4;
     }
-    EngineConfig ec = make_engine_config(c, hosts, bcast);
+    EngineConfig ec = make_engine_config(c, hosts, c.cloud ? std::vector<uint32_t>{} : bcast);
+    SrwExclusive relay_dispatch(&g_relay_dispatch_lock);
+    const bool keep_relay = err.empty() && c.relay == g_active_relay && c.role == g_active_relay_role &&
+                            c.discovery_port_base == g_active_relay_disc_base;
+    if (c.cloud && !keep_relay) {
+        g_cloud_state = ICV6_DLL_ERROR;
+        g_engine->relay_disconnected();
+        g_relay->stop();
+        g_active_relay = {};
+    }
+    g_role = c.role;
+    g_game_port = c.game_port;
+    g_disc_base = c.discovery_port_base;
+    g_engine->set_config(ec);
+    if (c.cloud) {
+        if (!keep_relay) {
+            if (err.empty() && g_relay_started && c.relay.generation <= g_relay_generation) err = "Cloud relay generation must increase";
+            if (err.empty()) {
+                if (g_relay->start(c.relay, c.role == ICV6_ROLE_HOST)) {
+                    g_active_relay = c.relay;
+                    g_active_relay_role = c.role;
+                    g_active_relay_disc_base = c.discovery_port_base;
+                    g_cloud_state = ICV6_DLL_INIT;
+                    g_relay_generation = c.relay.generation;
+                    g_relay_started = true;
+                    rerr = "Waiting for cloud relay Ready";
+                } else {
+                    err = "Could not start cloud relay pipe worker";
+                }
+            }
+        } else {
+            CsGuard g(g_cfg_cs);
+            rerr = g_last_error;
+        }
+    }
+    const bool cfg_err = !err.empty();
     {
         CsGuard g(g_cfg_cs);
         g_cfg = c;
@@ -1096,15 +1191,11 @@ static void reload_config(bool is_reload) {
         if (nic_failed) {
             g_last_error = "网卡固定失败: " + nic_err;
         } else {
-            g_last_error = cfg_err ? ("配置文件错误: " + err) : (!rok ? rerr : std::string());
+            g_last_error = cfg_err ? ("配置文件错误: " + err) : ((c.cloud || !rok) ? rerr : std::string());
         }
         if (is_reload) g_reload_count++;
     }
-    g_role = c.role;
-    g_game_port = c.game_port;
-    g_disc_base = c.discovery_port_base;
     log_set_level(c.log_level);
-    g_engine->set_config(ec);
     apply_patch_setting(c.enable_engine_patch);
     LOGI("config %s (%s): role=%s mode=%s host=%s%s game_port=%u discovery=%u p2p=%s fanout=%s patch=%s seq=%u",
          is_reload ? "reloaded" : "loaded",
@@ -1116,6 +1207,7 @@ static void reload_config(bool is_reload) {
 }
 
 static void refresh_broadcasts() {
+    if (g_cloud) return;
     std::vector<uint32_t> b = enumerate_broadcasts();
     EngineConfig ec;
     {
@@ -1131,6 +1223,7 @@ static void refresh_broadcasts() {
 }
 
 static void re_resolve_host() {
+    if (g_cloud) return;
     Config c;
     {
         CsGuard g(g_cfg_cs);
@@ -1194,6 +1287,7 @@ static void publish_ipc() {
     bool hooks = g_hooks_on.load();
     ipc_write([&](ICV6State *s) {
         if (!hooks) s->dll_state = g_stop ? ICV6_DLL_UNLOADING : ICV6_DLL_ERROR;
+        else if (c.cloud && g_cloud_state.load() != ICV6_DLL_READY) s->dll_state = (uint8_t)g_cloud_state.load();
         else if (snap.game_open) s->dll_state = snap.role == ICV6_ROLE_HOST ? ICV6_DLL_HOST_ACTIVE : ICV6_DLL_CLIENT_ACTIVE;
         else if (snap.lobby_open) s->dll_state = ICV6_DLL_HOST_ACTIVE;
         else s->dll_state = ICV6_DLL_READY;
@@ -1202,7 +1296,7 @@ static void publish_ipc() {
         s->game_kind = (uint8_t)g_game_kind;
         uint32_t f = 0;
         if (c.enable_p2p) f |= ICV6_FLAG_P2P_ENABLED;
-        if (c.vlan_broadcast_fanout || c.mode == ICV6_MODE_VLAN_BROADCAST) f |= ICV6_FLAG_VLAN_FANOUT;
+        if (!c.cloud && (c.vlan_broadcast_fanout || c.mode == ICV6_MODE_VLAN_BROADCAST)) f |= ICV6_FLAG_VLAN_FANOUT;
         if (snap.role == ICV6_ROLE_CLIENT && snap.joined) f |= ICV6_FLAG_HOST_CONNECTED;
         if (v6) f |= ICV6_FLAG_IPV6_READY;
         if (snap.game_open || snap.lobby_open) f |= ICV6_FLAG_IPV4_READY;
@@ -1229,7 +1323,7 @@ static void publish_ipc() {
         s->relayed_packets = snap.stats.relayed;
         s->direct_packets = snap.stats.direct;
         s->broadcast_fanout_packets = snap.stats.fanout;
-        s->dropped_packets = snap.stats.dropped + g_unmanaged_drops.load();
+        s->dropped_packets = snap.stats.dropped + g_unmanaged_drops.load() + g_relay->drops();
         /* NIC status (v3). */
         s->nic_mode = nic_pinned ? ICV6_NIC_MODE_PINNED : ICV6_NIC_MODE_AUTO;
         s->nic_status = nic_failed ? ICV6_NIC_STATUS_FAILED
@@ -1255,8 +1349,8 @@ static void publish_ipc() {
             p.link_type = v.link;
             p.state = v.state;
             p.is_host = v.is_host ? 1 : 0;
-            p.addr_family = v.ep.family;
-            p.port = v.ep.port;
+            p.addr_family = v.ep.is_relay() ? 0 : v.ep.family;
+            p.port = v.ep.is_relay() ? 0 : v.ep.port;
             p.rtt_ms = v.rtt;
             p.last_seen_ago_ms = v.last_seen_ago;
             p.tx_packets = v.tx_packets;
@@ -1271,6 +1365,57 @@ static void publish_ipc() {
 }
 
 /* ======================= threads ======================= */
+
+static void poll_relay() {
+    if (!g_cloud) return;
+    SrwExclusive relay_dispatch(&g_relay_dispatch_lock);
+    RelayFrame frame;
+    for (int i = 0; i < 64 && g_relay->pop(frame); ++i) {
+        const auto &header = frame.header;
+        const uint8_t *payload = frame.payload.data();
+        switch (header.kind) {
+        case RelayKind::Ready:
+            if (g_engine->relay_ready(get32(payload), get32(payload + 4))) {
+                g_cloud_state = ICV6_DLL_READY;
+                CsGuard g(g_cfg_cs);
+                g_last_error.clear();
+                LOGI("cloud relay pipe ready");
+            }
+            break;
+        case RelayKind::Data:
+            g_engine->on_relay_receive(header.channel, header.peer, payload, header.len, now_ms());
+            break;
+        case RelayKind::PeerGone:
+            if (g_engine->relay_peer_gone(get32(payload), now_ms())) {
+                g_cloud_state = ICV6_DLL_ERROR;
+                g_relay->stop();
+                g_active_relay = {};
+                CsGuard g(g_cfg_cs);
+                g_last_error = "Cloud relay host disconnected";
+            }
+            break;
+        case RelayKind::Disconnected:
+            g_cloud_state = ICV6_DLL_ERROR;
+            g_engine->relay_disconnected();
+            g_active_relay = {};
+            {
+                CsGuard g(g_cfg_cs);
+                g_last_error = "Cloud relay pipe disconnected (" + std::to_string(get32(payload)) + ")";
+                LOGI("%s", g_last_error.c_str());
+            }
+            break;
+        case RelayKind::Error: {
+            CsGuard g(g_cfg_cs);
+            g_last_error = "Cloud relay broker error (" + std::to_string(get32(payload)) + ")";
+            LOGE("%s", g_last_error.c_str());
+            break;
+        }
+        default:
+            break;
+        }
+        g_ipc_dirty = true;
+    }
+}
 
 static void worker_poll_once(uint8_t *buf, size_t bufsz) {
     struct Entry {
@@ -1311,7 +1456,7 @@ static void worker_poll_once(uint8_t *buf, size_t bufsz) {
         int sl = sizeof(ss);
         int n;
         ResolvedNIC nic;
-        bool pinned = nic_pinned_active(nic);
+        bool pinned = !g_cloud && nic_pinned_active(nic);
         if (pinned) {
             /* Pinned: receive with pktinfo and filter by ingress ifIndex + local dest. */
             RecvMeta meta;
@@ -1424,6 +1569,7 @@ DWORD WINAPI icv6_runtime_thread(LPVOID param) {
          g_game_kind == ICV6_GAME_DX12 ? "CivilizationVI_DX12" : (g_game_kind == ICV6_GAME_DX11 ? "CivilizationVI DX11"
                                                                                                 : "other process"));
 
+    g_relay = new RelayTransport;
     g_engine = new OverlayEngine(&g_io);
     {
         CsGuard g(g_cfg_cs);
@@ -1446,6 +1592,7 @@ DWORD WINAPI icv6_runtime_thread(LPVOID param) {
     std::vector<uint8_t> buf(65536);
     uint64_t last_tick = 0, last_pub = 0;
     while (!g_stop) {
+        poll_relay();
         if (ok && g_reg_count.load() > 0) worker_poll_once(buf.data(), buf.size());
         else WaitForSingleObject(g_wake, 20);
         uint64_t now = now_ms();
@@ -1466,6 +1613,8 @@ DWORD WINAPI icv6_runtime_thread(LPVOID param) {
         WaitForSingleObject(ctl, 15000);
         CloseHandle(ctl);
     }
+    g_relay->stop();
+    g_engine->relay_disconnected();
     /* Wake any threads blocked inside d_select / d_recvfrom before waiting for inflight detours */
     {
         std::vector<int> chans;
@@ -1489,6 +1638,8 @@ DWORD WINAPI icv6_runtime_thread(LPVOID param) {
     log_close();
     delete g_engine;
     g_engine = NULL;
+    delete g_relay;
+    g_relay = nullptr;
     if (g_wake) CloseHandle(g_wake);
     g_wake = NULL;
     WSACleanup();
