@@ -21,8 +21,7 @@ func TestCloudConfigFromTransport(t *testing.T) {
 	}
 	defer tr.Close()
 
-	sel := nicSelection{Mode: "pinned", AdapterID: "{GUID}"}
-	cfg, err := buildCloudInjectConfig(true, tr.Params(), sel)
+	cfg, err := buildCloudInjectConfig(true, tr.Params())
 	if err != nil {
 		t.Fatalf("cloudConfig: %v", err)
 	}
@@ -30,14 +29,14 @@ func TestCloudConfigFromTransport(t *testing.T) {
 		cfg.RelayLocalNonce != params.NonceHex() || cfg.RelayGeneration != 3 || cfg.RelayBrokerPID != uint32(os.Getpid()) {
 		t.Fatalf("cloud config mismatch: %+v", cfg)
 	}
-	if cfg.NICAdapterID != sel.AdapterID || cfg.EnableP2P {
-		t.Fatal("cloud config must disable P2P")
+	if cfg.NICPolicy != "auto" || cfg.NICAdapterID != "" || cfg.NICIPv4 != "" || cfg.NICIPv6 != "" || cfg.EnableP2P {
+		t.Fatal("cloud config must use Auto and disable P2P")
 	}
 
 	// Guest role maps to client.
 
-	cfg, err = buildCloudInjectConfig(false, tr.Params(), sel)
-	if err != nil || cfg.Role != "client" {
+	cfg, err = buildCloudInjectConfig(false, tr.Params())
+	if err != nil || cfg.Role != "client" || cfg.NICPolicy != "auto" {
 		t.Fatalf("guest config: %+v %v", cfg, err)
 	}
 }

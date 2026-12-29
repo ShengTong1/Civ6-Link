@@ -2,7 +2,6 @@ package ui
 
 import (
 	"civlink/core/inject"
-	"civlink/core/netx"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,12 +79,5 @@ func TestNICSelectionCorruptCanBeReset(t *testing.T) {
 		if sel, err := loadNICSelection(path); err != nil || !sel.IsAuto() {
 			t.Fatalf("reset failed: %+v %v", sel, err)
 		}
-	}
-}
-
-func TestNICOptionLabel(t *testing.T) {
-	adapter := netx.SessionAdapter{Name: "以太网", Desc: "Intel I219"}
-	if label := nicOptionLabel(adapter); label != "以太网（不可用）" {
-		t.Fatalf("unexpected label: %q", label)
 	}
 }

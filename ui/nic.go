@@ -114,13 +114,9 @@ func resolveNICSelection(sel nicSelection) (*netx.ResolvedNIC, error) {
 	return netx.ResolveNIC(sel.toNICSelection())
 }
 
-func nicOptionLabel(adapter netx.SessionAdapter) string {
-	name := []rune(adapter.Name)
-	if len(name) > 23 {
-		name = append(name[:22], '…')
+func (a *app) requestNIC(path string) (nicSelection, error) {
+	if a.usingCloud() {
+		return nicSelection{}, nil
 	}
-	if !adapter.HasUsable() {
-		return string(name) + "（不可用）"
-	}
-	return string(name)
+	return loadNICSelection(path)
 }

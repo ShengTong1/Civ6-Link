@@ -16,17 +16,31 @@ var (
 	warning = walk.RGB(160, 45, 30)
 )
 
-type app struct {
-	ctx                                          context.Context
-	mw                                           *walk.MainWindow
-	tabs                                         *walk.TabWidget
-	role, mode                                   *walk.ComboBox
-	admin, code                                  *walk.LineEdit
-	adminRow, detailsRow                         *walk.Composite
-	inviteLabel, status, hint, problem, feedback *walk.Label
-	paste, copyCode, start, stop                 *walk.PushButton
+const (
+	lanTab = iota
+	cloudTab
+)
 
-	settings settingsPanel
+type playControls struct {
+	role               *walk.ComboBox
+	admin              *walk.LineEdit
+	adminRow           *walk.Composite
+	code               *walk.LineEdit
+	codeLabel          *walk.Label
+	copy, paste, start *walk.PushButton
+}
+
+type app struct {
+	ctx                       context.Context
+	mw                        *walk.MainWindow
+	tabs                      *walk.TabWidget
+	tabIndex                  int
+	lan, cloud                playControls
+	nic                       lanNICPanel
+	settings                  settingsPanel
+	settingsButton, stop      *walk.PushButton
+	detailsRow                *walk.Composite
+	status, problem, feedback *walk.Label
 
 	ready, busy, armed, closing bool
 	settingsErr                 error
@@ -40,22 +54,14 @@ type app struct {
 func bar(children ...Widget) Composite {
 	return Composite{Layout: HBox{MarginsZero: true, Spacing: 8}, Children: children}
 }
-
-func note(text string) Label {
-	return Label{Text: text, EllipsisMode: EllipsisEnd, TextColor: dim}
-}
-
+func note(text string) Label { return Label{Text: text, EllipsisMode: EllipsisEnd, TextColor: dim} }
 func heading(text string, size int) Label {
 	return Label{Text: text, TextColor: ink, Font: Font{Family: "Microsoft YaHei UI", PointSize: size, Bold: true}}
 }
-
-func simplePage(title string, children ...Widget) TabPage {
-	return TabPage{Title: title, Layout: VBox{Spacing: 8, Margins: Margins{Left: 16, Right: 16, Top: 14, Bottom: 14}}, Children: children}
-}
-
 func fieldLabel(text string) Label {
-	return Label{Text: text, MinSize: Size{Width: 72}, MaxSize: Size{Width: 72}}
+	return Label{Text: text, MinSize: Size{Width: 65}, MaxSize: Size{Width: 65}}
 }
+
 func Run(smoke bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -65,11 +71,22 @@ func Run(smoke bool) error {
 	window := MainWindow{
 		AssignTo: &a.mw, Title: "CivLink · 文明 VI 联机助手", Visible: false,
 		Font: Font{Family: "Microsoft YaHei UI", PointSize: 10},
-		Size: Size{Width: 515, Height: 435}, MinSize: Size{Width: 420, Height: 390},
+		Size: Size{Width: 545, Height: 460}, MinSize: Size{Width: 460, Height: 415},
 		Background: SolidColorBrush{Color: walk.RGB(242, 246, 249)}, Layout: VBox{Spacing: 8},
 		Children: []Widget{
-			bar(heading("CivLink", 19), note("文明 VI 联机助手"), HSpacer{}),
-			TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []TabPage{a.playPage(), a.settingsPage()}},
+			bar(heading("CivLink", 19), note("文明 VI 联机助手"), HSpacer{},
+				PushButton{AssignTo: &a.settingsButton, Text: "⚙ 设置", OnClicked: a.toggleSettings}),
+			TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []TabPage{
+				a.playPage(&a.lan, false), a.playPage(&a.cloud, true),
+			}},
+			a.settingsDrawer(),
+			Composite{AssignTo: &a.detailsRow, Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
+				Label{AssignTo: &a.problem, TextColor: warning, EllipsisMode: EllipsisEnd},
+				HSpacer{}, PushButton{Text: "查看原因", OnClicked: a.showIssue},
+			}},
+			Label{AssignTo: &a.feedback, TextColor: dim, EllipsisMode: EllipsisEnd},
+			bar(Label{AssignTo: &a.status, TextColor: teal, EllipsisMode: EllipsisEnd}, HSpacer{},
+				PushButton{AssignTo: &a.stop, Text: "停止联机", MinSize: Size{Width: 104, Height: 32}, MaxSize: Size{Width: 104}, OnClicked: a.stopPlay}),
 		},
 	}
 	if icon != nil {
@@ -81,17 +98,12 @@ func Run(smoke bool) error {
 	}
 	defer a.mw.Dispose()
 	a.ready = true
+	a.tabs.CurrentIndexChanged().Attach(a.tabChanged)
 	a.resetChoice()
 	a.refreshNICOptions()
-	a.tabs.CurrentIndexChanged().Attach(func() {
-		if a.tabs.CurrentIndex() == 1 && !a.settings.dirtyNIC {
-			a.refreshNICOptions()
-		}
-	})
 	if smoke {
 		return a.smoke()
 	}
-
 	a.mw.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
 		if a.busy || a.settings.checking {
 			*canceled = true
@@ -119,82 +131,125 @@ func Run(smoke bool) error {
 	return nil
 }
 
-func (a *app) playPage() TabPage {
-	return simplePage("开始联机",
-		Composite{Layout: Grid{MarginsZero: true, Columns: 2, Spacing: 8}, Children: []Widget{
-			Label{Row: 0, Column: 0, Text: "你的身份", MinSize: Size{Width: 72}, MaxSize: Size{Width: 72}},
-			ComboBox{Row: 0, Column: 1, AssignTo: &a.role, Model: []string{"我要建房（房主）", "我要加入（客机）"}, CurrentIndex: 0, OnCurrentIndexChanged: a.resetChoice},
-			Label{Row: 1, Column: 0, Text: "联机方式", MinSize: Size{Width: 72}, MaxSize: Size{Width: 72}},
-			ComboBox{Row: 1, Column: 1, AssignTo: &a.mode, Model: []string{"云中继联机（推荐）", "局域网或虚拟局域网（如 Radmin）"}, CurrentIndex: 0, OnCurrentIndexChanged: a.resetChoice},
-		}},
-		Composite{AssignTo: &a.adminRow, Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
+func (a *app) playPage(p *playControls, cloud bool) TabPage {
+	title := "局域网联机"
+	if cloud {
+		title = "云中继联机"
+	}
+	rows := []Widget{
+		bar(fieldLabel("你的身份"),
+			ComboBox{AssignTo: &p.role, Model: []string{"我要建房（房主）", "我要加入（客机）"}, CurrentIndex: 0, OnCurrentIndexChanged: a.resetChoice}, HSpacer{}),
+	}
+	if cloud {
+		rows = append(rows, Composite{AssignTo: &p.adminRow, Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
 			fieldLabel("开房密钥"),
-			LineEdit{AssignTo: &a.admin, StretchFactor: 1, PasswordMode: true, MaxLength: 128, CueBanner: "向服务器管理员索取"},
-		}},
-		bar(Label{AssignTo: &a.inviteLabel, MinSize: Size{Width: 72}, MaxSize: Size{Width: 72}},
-			LineEdit{AssignTo: &a.code, MaxLength: maxInviteInput, StretchFactor: 1, OnTextChanged: a.codeChanged},
-			PushButton{AssignTo: &a.paste, Text: "粘贴", OnClicked: a.pasteInvite},
-			PushButton{AssignTo: &a.copyCode, Text: "复制", OnClicked: a.copyInvite}),
-		Label{AssignTo: &a.hint, TextColor: dim, EllipsisMode: EllipsisEnd},
-		bar(PushButton{AssignTo: &a.start, Text: "开始联机", StretchFactor: 3, MinSize: Size{Height: 39}, Font: Font{Family: "Microsoft YaHei UI", PointSize: 11, Bold: true}, OnClicked: a.startPlay},
-			PushButton{AssignTo: &a.stop, Text: "停止联机", StretchFactor: 1, MinSize: Size{Height: 39}, OnClicked: a.stopPlay}),
-		Label{AssignTo: &a.status, TextColor: teal, Font: Font{Family: "Microsoft YaHei UI", PointSize: 12, Bold: true}, EllipsisMode: EllipsisEnd},
-		Composite{AssignTo: &a.detailsRow, Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
-			Label{AssignTo: &a.problem, TextColor: warning, EllipsisMode: EllipsisEnd},
-			HSpacer{},
-			PushButton{Text: "查看原因", OnClicked: a.showIssue},
-		}},
-		Label{AssignTo: &a.feedback, TextColor: dim, EllipsisMode: EllipsisEnd},
+			LineEdit{AssignTo: &p.admin, StretchFactor: 1, PasswordMode: true, MaxLength: 128, CueBanner: "向服务器管理员索取"},
+		}})
+	} else {
+		rows = append(rows, bar(fieldLabel("使用网卡"),
+			ComboBox{AssignTo: &a.nic.combo, OnCurrentIndexChanged: a.chooseNIC}, HSpacer{}),
+			Label{AssignTo: &a.nic.note, TextColor: dim, EllipsisMode: EllipsisEnd})
+	}
+	copyLabel := "复制地址"
+	if cloud {
+		copyLabel = "复制邀请"
+	}
+	rows = append(rows,
+		bar(Label{AssignTo: &p.codeLabel, MinSize: Size{Width: 65}, MaxSize: Size{Width: 65}},
+			LineEdit{AssignTo: &p.code, MaxLength: maxInviteInput, StretchFactor: 1, OnTextChanged: a.codeChanged},
+			PushButton{AssignTo: &p.paste, Text: "粘贴", OnClicked: a.pasteInvite},
+			PushButton{AssignTo: &p.copy, Text: copyLabel, OnClicked: a.copyInvite}),
+		PushButton{AssignTo: &p.start, Text: "开始联机", MinSize: Size{Height: 39},
+			Font: Font{Family: "Microsoft YaHei UI", PointSize: 11, Bold: true}, OnClicked: a.startPlay},
 		VSpacer{},
 	)
+	if cloud {
+		rows = append(rows, note("默认使用内置中继，自动选用网络。可在设置中更改服务器。"),
+			note("中继传输未加密，邀请请私发给好友。"))
+	} else {
+		rows = append(rows, bar(note("请先和好友连到同一个局域网或虚拟网络。"), HSpacer{},
+			PushButton{Text: "检查防火墙", OnClicked: func() { a.showSettings(true) }}))
+	}
+	return TabPage{Title: title, Layout: VBox{Spacing: 9, Margins: Margins{Left: 16, Right: 16, Top: 14, Bottom: 14}}, Children: rows}
 }
 
-func (a *app) host() bool       { return a.role.CurrentIndex() == 0 }
-func (a *app) usingCloud() bool { return a.mode.CurrentIndex() == 0 }
+func (a *app) usingCloud() bool { return a.tabIndex == cloudTab }
+func (a *app) controls() *playControls {
+	if a.usingCloud() {
+		return &a.cloud
+	}
+	return &a.lan
+}
+func (a *app) host() bool { return a.controls().role.CurrentIndex() == 0 }
+func (a *app) idle() bool { return !a.busy && !a.armed && a.session == nil }
+
+func (a *app) tabChanged() {
+	index := a.tabs.CurrentIndex()
+	if !a.ready || index == a.tabIndex {
+		return
+	}
+	if !a.idle() || a.settings.checking {
+		a.tabs.SetCurrentIndex(a.tabIndex)
+		return
+	}
+	a.tabIndex = index
+	a.resetChoice()
+	if !a.usingCloud() {
+		a.refreshNICOptions()
+	}
+}
 
 func (a *app) resetChoice() {
-	if !a.ready || a.busy || a.armed {
+	if !a.ready || !a.idle() {
 		return
 	}
 	a.pending = startRequest{}
 	a.message, a.issue = "未开始", nil
 	a.feedback.SetText("")
-	a.code.SetText("")
-	a.admin.SetText(a.cloudSettings.Admin)
+	a.lan.code.SetText("")
+	a.cloud.code.SetText("")
+	a.cloud.admin.SetText(a.cloudSettings.Admin)
 	a.resetFirewall()
 	a.render()
 }
 
 func (a *app) render() {
-	host, cloud := a.host(), a.usingCloud()
-	idle := !a.busy && !a.armed && a.session == nil
-	a.role.SetEnabled(idle && !a.settings.checking)
-	a.mode.SetEnabled(idle && !a.settings.checking)
-	a.settings.editor.SetEnabled(idle && !a.settings.checking)
-	a.adminRow.SetVisible(host && cloud)
-	a.admin.SetEnabled(idle)
-	a.code.SetReadOnly(host || !idle)
-	a.code.SetCueBanner("")
-	a.inviteLabel.SetText("好友邀请")
-	if host {
-		a.inviteLabel.SetText("我的邀请")
-	} else if !cloud {
-		a.inviteLabel.SetText("房主地址")
-		a.code.SetCueBanner("IP 或地址邀请码")
+	p := a.controls()
+	host, cloud, idle := a.host(), a.usingCloud(), a.idle()
+	p.role.SetEnabled(idle)
+	a.nic.combo.SetEnabled(idle)
+	a.settings.relayEditor.SetEnabled(idle)
+	a.settings.restoreNIC.SetEnabled(idle && !a.settings.checking)
+	a.settings.restoreNIC.SetVisible(a.nic.loadErr != nil)
+	a.settings.nicWarning.SetVisible(a.nic.loadErr != nil)
+	if p.adminRow != nil {
+		p.adminRow.SetVisible(host)
+		p.admin.SetEnabled(idle)
 	}
-	a.paste.SetVisible(!host)
-	a.paste.SetEnabled(idle)
-	a.copyCode.SetVisible(host)
-	a.copyCode.SetEnabled(host && a.code.Text() != "")
+	p.code.SetReadOnly(host || !idle)
+	p.code.SetCueBanner("")
 	if cloud {
-		a.hint.SetText("云中继传输未加密，邀请请私发给好友。")
+		p.codeLabel.SetText("好友邀请")
+		if host {
+			p.codeLabel.SetText("邀请码")
+			p.code.SetCueBanner("开始联机后生成")
+		}
+	} else if host {
+		p.codeLabel.SetText("我的地址")
+		p.code.SetText(a.nic.address)
+		p.code.SetCueBanner("请先选用有 IPv4 地址的网卡")
 	} else {
-		a.hint.SetText("请先和好友连到同一个局域网或虚拟网络。")
+		p.codeLabel.SetText("房主地址")
+		p.code.SetCueBanner("IP 或 IP:端口，默认 62056")
 	}
-	a.start.SetEnabled(!a.settings.checking && (idle || (!a.busy && a.session != nil && a.session.retry)))
+	p.paste.SetVisible(!host)
+	p.paste.SetEnabled(idle)
+	p.copy.SetVisible(host)
+	p.copy.SetEnabled(host && p.code.Text() != "")
+	p.start.SetEnabled(!a.settings.checking && (idle || (!a.busy && a.session != nil && a.session.retry)))
 	a.stop.SetEnabled(!a.settings.checking && !a.busy && (a.armed || a.session != nil))
 	a.stop.SetText("停止联机")
-	if a.armed && a.session == nil {
+	if a.armed && !cloud {
 		a.stop.SetText("取消等待")
 	}
 	a.status.SetText(a.message)
@@ -213,37 +268,37 @@ func (a *app) post(fn func()) {
 		})
 	}
 }
-
 func (a *app) codeChanged() {
-	if a.ready && !a.host() && !a.busy && !a.armed && a.session == nil && a.issue != nil {
+	if a.ready && !a.host() && a.idle() && a.issue != nil {
 		a.message, a.issue = "未开始", nil
 		a.render()
 	}
 }
-
 func (a *app) pasteInvite() {
 	value, err := walk.Clipboard().Text()
 	if err != nil || len(value) > maxInviteInput {
-		a.feedback.SetText("无法读取剪贴板，请手动粘贴邀请。")
+		a.feedback.SetText("无法读取剪贴板，请手动粘贴。")
 		return
 	}
-	a.code.SetText(strings.TrimSpace(value))
+	a.controls().code.SetText(strings.TrimSpace(value))
 	a.feedback.SetText("")
 }
-
 func (a *app) copyInvite() {
-	if err := walk.Clipboard().SetText(a.code.Text()); err != nil {
-		a.code.SetFocus()
-		a.code.SetTextSelection(0, -1)
-		a.feedback.SetText("已选中邀请，请按 Ctrl+C 复制。")
+	code := a.controls().code
+	if err := walk.Clipboard().SetText(code.Text()); err != nil {
+		code.SetFocus()
+		code.SetTextSelection(0, -1)
+		a.feedback.SetText("已选中内容，请按 Ctrl+C 复制。")
 		return
 	}
-	a.feedback.SetText("已复制邀请，请发给好友。")
+	if a.usingCloud() {
+		a.feedback.SetText("已复制邀请，请私发给好友。")
+	} else {
+		a.feedback.SetText("已复制地址，请发给好友。")
+	}
 }
-
 func (a *app) showIssue() {
-	if a.issue == nil {
-		return
+	if a.issue != nil {
+		walk.MsgBox(a.mw, "联机问题", issueDetails(a.issue), walk.MsgBoxIconInformation)
 	}
-	walk.MsgBox(a.mw, "联机问题", issueDetails(a.issue), walk.MsgBoxIconInformation)
 }

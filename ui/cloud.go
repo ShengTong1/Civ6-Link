@@ -47,7 +47,8 @@ func cloudErrorText(err error) string {
 }
 
 func connectCloud(parent context.Context, req startRequest) (*playSession, error) {
-	cfg := relay.ClientConfig{Endpoint: req.relayAddr, Admin: req.admin, NICSelection: req.nic.toNICSelection()}
+	// Cloud uses Windows routing even if the LAN flow saved a pinned NIC.
+	cfg := relay.ClientConfig{Endpoint: req.relayAddr, Admin: req.admin}
 	if !req.host {
 		cfg.Endpoint, cfg.Invite = req.invite.RelayEndpoint, &req.invite
 	}
@@ -74,12 +75,12 @@ func connectCloud(parent context.Context, req startRequest) (*playSession, error
 		client.Close()
 		return nil, err
 	}
-	// The game connection and teardown only need the role and NIC once joined.
-	s.request = startRequest{host: req.host, cloud: true, nic: req.nic}
+	// The game connection and teardown only need the role once joined.
+	s.request = startRequest{host: req.host, cloud: true}
 	return s, nil
 }
 
-func buildCloudInjectConfig(host bool, params relay.SessionParams, sel nicSelection) (inject.Config, error) {
+func buildCloudInjectConfig(host bool, params relay.SessionParams) (inject.Config, error) {
 	role := "client"
 	if host {
 		role = "host"
@@ -91,7 +92,7 @@ func buildCloudInjectConfig(host bool, params relay.SessionParams, sel nicSelect
 	if err != nil {
 		return cfg, err
 	}
-	applyNICToInjectConfig(&cfg, sel)
+	cfg.NICPolicy = "auto"
 	return cfg, cfg.Validate()
 }
 
@@ -102,7 +103,7 @@ func (s *playSession) prepareBridge(parent context.Context, game inject.Game) (i
 	if err != nil {
 		return inject.Config{}, err
 	}
-	cfg, err := buildCloudInjectConfig(s.request.host, params, s.request.nic)
+	cfg, err := buildCloudInjectConfig(s.request.host, params)
 	if err != nil {
 		return cfg, err
 	}

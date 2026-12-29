@@ -16,6 +16,7 @@ import (
 )
 
 const maxInviteInput = 2048
+const waitingForGame = "等待《文明 VI》启动，随后自动加载联机组件"
 
 type startRequest struct {
 	host, cloud        bool
@@ -59,16 +60,16 @@ func issueDetails(err error) string {
 
 func (a *app) readRequest() (startRequest, error) {
 	req := startRequest{host: a.host(), cloud: a.usingCloud()}
-	sel, err := loadNICSelection(nicConfigPath())
+	sel, err := a.requestNIC(nicConfigPath())
 	if err != nil {
 		return req, err
 	}
-	resolved, err := resolveNICSelection(sel)
-	if err != nil {
-		return req, &playIssue{"所选网卡不可用，请在设置中重选。", err}
-	}
 	req.nic = sel
 	if !req.cloud {
+		resolved, err := resolveNICSelection(sel)
+		if err != nil {
+			return req, &playIssue{"所选网卡不可用，请在局域网页重新选择。", err}
+		}
 		if resolved != nil && !resolved.HasIPv4() {
 			return req, errors.New("所选网卡没有可用于局域网联机的 IPv4 地址，请重选。")
 		}
@@ -76,7 +77,7 @@ func (a *app) readRequest() (startRequest, error) {
 		if req.host {
 			req.direct.Role = "host"
 		} else {
-			host, err := netx.ParseHostInput(a.code.Text())
+			host, err := netx.ParseHostInput(a.controls().code.Text())
 			if err != nil {
 				return req, errors.New("请粘贴房主发来的地址或地址邀请码。")
 			}
@@ -87,7 +88,7 @@ func (a *app) readRequest() (startRequest, error) {
 	}
 
 	if !req.host {
-		req.invite, err = relay.DecodeInvite(strings.TrimSpace(a.code.Text()))
+		req.invite, err = relay.DecodeInvite(strings.TrimSpace(a.controls().code.Text()))
 		if err != nil {
 			return req, errors.New("邀请无效，请向房主索取完整的新邀请。")
 		}
@@ -97,7 +98,7 @@ func (a *app) readRequest() (startRequest, error) {
 		return req, a.settingsErr
 	}
 	req.relayAddr, req.profile = a.cloudSettings.RelayAddr, a.cloudSettings.Profile
-	key, err := parseCredentialHex(strings.TrimSpace(a.admin.Text()))
+	key, err := parseCredentialHex(strings.TrimSpace(a.cloud.admin.Text()))
 	if err != nil {
 		return req, errors.New("请填写服务器管理员提供的开房密钥。")
 	}
@@ -115,7 +116,7 @@ func (a *app) startPlay() {
 		if a.session.retry {
 			a.session.retry = false
 			a.armed = true
-			a.message = "等待游戏启动"
+			a.message = waitingForGame
 			a.render()
 			a.tick()
 		}
@@ -130,7 +131,7 @@ func (a *app) startPlay() {
 	if !req.cloud {
 		a.pending = req
 		a.armed = true
-		a.message = "等待游戏启动"
+		a.message = waitingForGame
 		a.render()
 		a.tick()
 		return
@@ -151,10 +152,10 @@ func (a *app) startPlay() {
 			}
 			a.session = session
 			if req.host {
-				a.code.SetText(session.invite)
+				a.cloud.code.SetText(session.invite)
 			}
 			a.armed = true
-			a.message = "已连接中继，等待游戏启动"
+			a.message = waitingForGame
 			a.render()
 			a.tick()
 		})
@@ -184,9 +185,9 @@ func (a *app) tick() {
 				a.render()
 				return
 			}
-			message := "等待游戏启动"
+			message := waitingForGame
 			if s != nil && s.client != nil {
-				message = "已连接中继，等待游戏启动"
+				message = waitingForGame
 				if !s.client.Snapshot().Connected {
 					message = "正在重新连接云中继…"
 				}
@@ -204,7 +205,7 @@ func (a *app) tick() {
 		return
 	}
 	if s != nil && s.process != 0 && a.issue == nil && s.client != nil {
-		message := "已连接，可以进入游戏"
+		message := "已就绪，可以进入游戏"
 		if !s.client.Snapshot().Connected {
 			message = "正在重新连接云中继…"
 		}
@@ -218,30 +219,30 @@ func (a *app) tick() {
 func (a *app) attach(s *playSession, game inject.Game) {
 	a.armed = false
 	a.busy = true
-	a.message = "正在准备游戏…"
+	a.message = "正在加载联机组件…"
 	a.render()
 	go func() {
 		err := s.attachGame(a.ctx, game)
+		if err != nil && s.process == 0 && s.client != nil {
+			_ = s.stop(a.ctx)
+			s.client = nil
+		}
 		a.post(func() {
 			a.busy = false
 			if err != nil {
 				a.message, a.issue = "游戏准备失败", err
-				if a.session != nil || s.process != 0 {
+				if s.process != 0 {
 					a.session = s
-					s.retry = s.process == 0
+				} else {
+					a.session = nil
+					if s.request.cloud && s.request.host {
+						a.cloud.code.SetText("")
+					}
 				}
 			} else {
 				a.session = s
-				a.message = "已连接，可以进入游戏"
+				a.message = "已就绪，可以进入游戏"
 				a.feedback.SetText("在游戏中打开「多人模式 → 局域网」。")
-				if s.request.host && !s.request.cloud {
-					a.code.SetText(lanInvite(s.request.nic))
-					if a.code.Text() == "" {
-						a.feedback.SetText("请把同一网络中的本机地址发给好友。")
-					} else {
-						a.feedback.SetText("复制地址给好友，并在游戏的局域网里建房。")
-					}
-				}
 			}
 			a.render()
 		})
