@@ -11,15 +11,14 @@ import (
 	"time"
 
 	"github.com/lxn/walk"
-	"github.com/lxn/win"
 )
 
 type lanNICPanel struct {
-	combo     *walk.ComboBox
-	note      *walk.Label
-	copy      *walk.PushButton
-	choices   []nicSelection
-	labels    []string
+	table         *walk.TableView
+	model         lanNICTable
+	note, caption *walk.Label
+	copy          *walk.PushButton
+
 	refreshed time.Time
 	filling   bool
 	loadErr   error
@@ -37,18 +36,30 @@ func (n lanAdapter) hasMetric() bool {
 	return n.IfIndex4 != 0 && n.Metric4 != 0 && n.Metric4 != math.MaxUint32
 }
 
-func (n lanAdapter) label() string {
-	name := []rune(n.Name)
-	if len(name) > 14 {
-		name = append(name[:13], '…')
-	}
+type lanNICRow struct {
+	selection nicSelection
+	cells     [3]string
+}
+
+type lanNICTable struct {
+	walk.TableModelBase
+	rows []lanNICRow
+}
+
+func (m *lanNICTable) RowCount() int             { return len(m.rows) }
+func (m *lanNICTable) Value(row, column int) any { return m.rows[row].cells[column] }
+
+func (n lanAdapter) cells() [3]string {
 	metric := "未知"
 	if n.hasMetric() {
 		metric = strconv.FormatUint(uint64(n.Metric4), 10)
 	}
-	return string(name) + " · " + n.ip.String() + " · 优先级 " + metric
+	return [3]string{n.Name, n.ip.String(), metric}
 }
 
+func autoNICRow() lanNICRow {
+	return lanNICRow{cells: [3]string{"自动选择"}}
+}
 func lanAdapterChoices(adapters []netx.SessionAdapter) (options []lanAdapter, automatic lanAdapter) {
 	for _, adapter := range adapters {
 		ip, ok := adapter.PrimaryAddr(4)
@@ -77,9 +88,8 @@ func lanAdapterChoices(adapters []netx.SessionAdapter) (options []lanAdapter, au
 
 func (a *app) refreshIdleNIC() {
 	p := &a.nic
-	if a.idle() && !a.usingCloud() && p.combo.Visible() &&
-		time.Since(p.refreshed) >= 5*time.Second &&
-		win.SendMessage(p.combo.Handle(), win.CB_GETDROPPEDSTATE, 0, 0) == 0 {
+	if a.idle() && !a.usingCloud() && p.table.Visible() &&
+		time.Since(p.refreshed) >= 5*time.Second {
 		a.refreshNICOptions()
 	}
 }
@@ -92,36 +102,36 @@ func (a *app) refreshNICOptions() {
 	adapters, listErr := netx.ListSessionAdapters()
 	options, automatic := lanAdapterChoices(adapters)
 	p.loadErr, p.address = loadErr, ""
-	autoLabel := "自动选择"
 	if automatic.ip.IsValid() {
-		autoLabel += " · " + automatic.label()
 		p.address = automatic.ip.String()
 	}
-	labels := []string{autoLabel}
-	p.choices = []nicSelection{{}}
+	rows := []lanNICRow{autoNICRow()}
 	index := 0
 	p.note.SetText("")
 	for _, adapter := range options {
 		choice := nicSelection{Mode: netx.NICModePinned, AdapterID: adapter.ID}
 		if !current.IsAuto() && strings.EqualFold(current.AdapterID, adapter.ID) {
-			index, choice = len(labels), current
+			index, choice = len(rows), current
 			p.address = ""
 			resolved, err := resolveNICSelection(current)
 			if err == nil && resolved.HasIPv4() {
 				adapter.ip = resolved.IPv4
 				p.address = adapter.ip.String()
 			} else {
+				adapter.ip = netip.Addr{}
 				p.note.SetText("已保存的网卡地址不可用，请重新选择。")
 			}
 		}
-		labels = append(labels, adapter.label())
-		p.choices = append(p.choices, choice)
+		cells := adapter.cells()
+		if !adapter.ip.IsValid() {
+			cells[1] = ""
+		}
+		rows = append(rows, lanNICRow{selection: choice, cells: cells})
 	}
 	if !current.IsAuto() && index == 0 {
-		index = len(labels)
+		index = len(rows)
 		p.address = ""
-		labels = append(labels, "原网卡已找不到")
-		p.choices = append(p.choices, current)
+		rows = append(rows, lanNICRow{selection: current, cells: [3]string{"原网卡已找不到"}})
 	}
 	switch {
 	case loadErr != nil:
@@ -134,12 +144,13 @@ func (a *app) refreshNICOptions() {
 		p.note.SetText("找不到可分享的 IPv4，请连接网络或更换网卡。")
 	}
 	p.note.SetVisible(p.note.Text() != "")
-	if !slices.Equal(p.labels, labels) {
-		p.labels = labels
-		p.combo.SetModel(labels)
+	changed := !slices.Equal(p.model.rows, rows)
+	if changed {
+		p.model.rows = rows
+		p.model.PublishRowsReset()
 	}
-	if p.combo.CurrentIndex() != index {
-		p.combo.SetCurrentIndex(index)
+	if changed || p.table.CurrentIndex() != index {
+		_ = p.table.SetCurrentIndex(index)
 	}
 	a.render()
 }
@@ -149,11 +160,11 @@ func (a *app) chooseNIC() {
 	if !a.ready || p.filling || !a.idle() || a.usingCloud() {
 		return
 	}
-	index := p.combo.CurrentIndex()
-	if index < 0 || index >= len(p.choices) {
+	index := p.table.CurrentIndex()
+	if index < 0 || index >= p.model.RowCount() {
 		return
 	}
-	sel := p.choices[index]
+	sel := p.model.rows[index].selection
 	if resolved, err := resolveNICSelection(sel); err != nil || (resolved != nil && !resolved.HasIPv4()) {
 		a.refreshNICOptions()
 		p.note.SetText("此网卡无可用 IPv4，请启用它或重新选择。")

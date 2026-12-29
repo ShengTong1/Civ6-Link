@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	ink     = walk.RGB(25, 46, 64)
+	ink     = walk.RGB(15, 23, 42)
 	dim     = walk.RGB(72, 91, 107)
 	teal    = walk.RGB(0, 100, 87)
 	warning = walk.RGB(160, 45, 30)
@@ -72,7 +72,7 @@ func Run(smoke bool) error {
 		AssignTo: &a.mw, Title: "CivLink · 文明 VI 联机助手", Visible: false,
 		Font: Font{Family: "Microsoft YaHei UI", PointSize: 10},
 		Size: Size{Width: 545, Height: 460}, MinSize: Size{Width: 460, Height: 415},
-		Background: SolidColorBrush{Color: walk.RGB(242, 246, 249)}, Layout: VBox{Spacing: 8},
+		Background: SolidColorBrush{Color: walk.RGB(248, 250, 252)}, Layout: VBox{Spacing: 8},
 		Children: []Widget{
 			bar(heading("CivLink", 19), note("文明 VI 联机助手"), HSpacer{},
 				PushButton{AssignTo: &a.settingsButton, Text: "⚙ 设置", OnClicked: a.toggleSettings}),
@@ -157,9 +157,7 @@ func (a *app) playPage(p *playControls, cloud bool) TabPage {
 		)
 	} else {
 		rows = append(rows,
-			bar(fieldLabel("使用网卡"),
-				ComboBox{AssignTo: &a.nic.combo, StretchFactor: 1, OnCurrentIndexChanged: a.chooseNIC},
-				PushButton{AssignTo: &a.nic.copy, Text: "复制地址", MinSize: Size{Width: 90}, OnClicked: a.copyInvite}),
+			a.lanNICRow(),
 			Label{AssignTo: &a.nic.note, Visible: false, TextColor: warning, EllipsisMode: EllipsisEnd},
 		)
 	}
@@ -181,8 +179,29 @@ func (a *app) playPage(p *playControls, cloud bool) TabPage {
 	if !cloud {
 		rows = append(rows, bar(HSpacer{}, PushButton{Text: "检查防火墙", OnClicked: func() { a.showSettings(true) }}))
 	}
-	return TabPage{Title: title, Background: SolidColorBrush{Color: walk.RGB(242, 246, 249)},
+	return TabPage{Title: title, Background: SolidColorBrush{Color: walk.RGB(248, 250, 252)},
 		Layout: VBox{Margins: Margins{Left: 5, Top: 9, Right: 5, Bottom: 5}}, Children: []Widget{roundedCard(rows...)}}
+}
+func (a *app) lanNICRow() Composite {
+	return bar(
+		Label{AssignTo: &a.nic.caption, Text: "使用网卡", MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}, Alignment: AlignHNearVNear},
+		TableView{
+			AssignTo: &a.nic.table, Model: &a.nic.model, MinSize: Size{Width: 368, Height: 124}, MaxSize: Size{Height: 124},
+			StretchFactor: 1, LastColumnStretched: true, NotSortableByHeaderClick: true,
+			ColumnsSizable: false, ColumnsOrderable: false, AlternatingRowBG: true,
+			OnCurrentIndexChanged: a.chooseNIC,
+			Columns: []TableViewColumn{
+				{Title: "网卡名称", Width: 156},
+				{Title: "IPv4 地址", Width: 116},
+				{Title: "优先级", Width: 70},
+			},
+		},
+		// Keep the action slot even in guest mode, where the copy button is hidden.
+		Composite{MinSize: Size{Width: 90}, MaxSize: Size{Width: 90}, Alignment: AlignHNearVNear,
+			Layout: HBox{MarginsZero: true}, Children: []Widget{
+				PushButton{AssignTo: &a.nic.copy, Text: "复制地址", MinSize: Size{Width: 90}, OnClicked: a.copyInvite},
+			}},
+	)
 }
 func (a *app) usingCloud() bool { return a.tabIndex == cloudTab }
 func (a *app) controls() *playControls {
@@ -228,7 +247,7 @@ func (a *app) render() {
 	p := a.controls()
 	host, cloud, idle := a.host(), a.usingCloud(), a.idle()
 	p.role.SetEnabled(idle)
-	a.nic.combo.SetEnabled(idle)
+	a.nic.table.SetEnabled(idle)
 	a.cloud.relay.SetEnabled(idle)
 	a.settings.restoreNIC.SetEnabled(idle && !a.settings.checking)
 	a.settings.restoreNIC.SetVisible(a.nic.loadErr != nil)

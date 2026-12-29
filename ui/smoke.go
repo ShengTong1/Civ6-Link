@@ -12,16 +12,19 @@ func (a *app) smoke() error {
 	if a.nic.copy.Enabled() != (a.nic.address != "") {
 		return errors.New("局域网房主地址未在启动前显示")
 	}
+	if a.nic.model.rows[0].cells != [3]string{"自动选择", "", ""} {
+		return errors.New("自动选择行包含额外信息")
+	}
 	a.lan.role.SetCurrentIndex(1)
 	a.startPlay()
 	if a.issue == nil {
 		return errors.New("局域网无效请求未被拦截")
 	}
-	nicIndex := a.nic.combo.CurrentIndex()
+	nicIndex := a.nic.table.CurrentIndex()
 	if err := a.tabs.SetCurrentIndex(cloudTab); err != nil {
 		return err
 	}
-	if a.issue != nil || a.cloud.code.Text() != "" || a.stop.Enabled() || a.nic.combo.Visible() {
+	if a.issue != nil || a.cloud.code.Text() != "" || a.stop.Enabled() || a.nic.table.Visible() {
 		return errors.New("切换云中继后残留局域网状态")
 	}
 	a.cloud.admin.SetText("")
@@ -47,7 +50,7 @@ func (a *app) smoke() error {
 	if err := a.tabs.SetCurrentIndex(lanTab); err != nil {
 		return err
 	}
-	if a.issue != nil || a.lan.code.Text() != "" || a.nic.combo.CurrentIndex() != nicIndex {
+	if a.issue != nil || a.lan.code.Text() != "" || a.nic.table.CurrentIndex() != nicIndex {
 		return errors.New("切回局域网时未清除临时数据或恢复网卡偏好")
 	}
 	return nil

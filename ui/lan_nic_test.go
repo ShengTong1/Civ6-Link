@@ -4,7 +4,6 @@ import (
 	"civlink/core/netx"
 	"math"
 	"net/netip"
-	"strings"
 	"testing"
 )
 
@@ -33,11 +32,11 @@ func TestLANAdapterPriorityAndAutomaticAddress(t *testing.T) {
 		t.Fatalf("valid IPv4 metrics did not sort ascending: %+v", options[:3])
 	}
 	for _, option := range options[3:] {
-		if option.hasMetric() || !strings.HasSuffix(option.label(), "优先级 未知") {
-			t.Fatalf("unexpected metric label: %q", option.label())
+		if option.hasMetric() || option.cells()[2] != "未知" {
+			t.Fatalf("unexpected metric label: %q", option.cells())
 		}
 	}
-	if got := auto.label(); got != "测试虚拟网 · 26.1.1.8 · 优先级 15" {
+	if got := auto.cells(); got != [3]string{"测试虚拟网", "26.1.1.8", "15"} {
 		t.Fatalf("automatic address ignored LAN eligibility or metric: %q", got)
 	}
 }
@@ -50,5 +49,12 @@ func TestRelayEndpointInput(t *testing.T) {
 	}
 	if _, err := relayEndpoint("https://relay.example.com"); err == nil {
 		t.Fatal("accepted a URL instead of a relay endpoint")
+	}
+}
+
+func TestAutomaticNICRowHasNoDisplayDetails(t *testing.T) {
+	row := autoNICRow()
+	if row.cells != [3]string{"自动选择", "", ""} || !row.selection.IsAuto() {
+		t.Fatalf("unexpected automatic row: %v", row.cells)
 	}
 }
