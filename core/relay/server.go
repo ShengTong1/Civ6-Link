@@ -131,21 +131,32 @@ func (s *Server) tickUDP(conn *net.UDPConn, now time.Time) {
 }
 
 func (s *Server) write(conn *net.UDPConn, out []outbound) {
+	if len(out) == 0 {
+		return
+	}
+	// One deadline covers the whole batch: a per-packet SetWriteDeadline is an
+	// extra syscall on the hot forwarding path and gives each packet a fresh
+	// 5 ms budget. Forwarded counters are accumulated locally and published in
+	// one lock acquisition instead of one per datagram.
+	var forwarded, forwardedBytes uint64
+	var sendErrs uint64
+	deadline := time.Now().Add(5 * time.Millisecond)
+	_ = conn.SetWriteDeadline(deadline)
 	for _, p := range out {
-		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Millisecond))
 		n, err := conn.WriteToUDPAddrPort(p.raw, p.to)
-		s.mu.Lock()
 		if err != nil {
-			s.stats.SendErrors++
+			sendErrs++
 		} else if Kind(p.raw[5]) == Data {
-			s.stats.Forwarded++
-			s.stats.ForwardedBytes += uint64(n)
+			forwarded++
+			forwardedBytes += uint64(n)
 		}
-		s.mu.Unlock()
 	}
-	if len(out) > 0 {
-		_ = conn.SetWriteDeadline(time.Time{})
-	}
+	_ = conn.SetWriteDeadline(time.Time{})
+	s.mu.Lock()
+	s.stats.SendErrors += sendErrs
+	s.stats.Forwarded += forwarded
+	s.stats.ForwardedBytes += forwardedBytes
+	s.mu.Unlock()
 }
 
 func (s *Server) handle(raw []byte, addr netip.AddrPort, now time.Time) []outbound {

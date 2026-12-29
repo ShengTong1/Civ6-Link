@@ -63,6 +63,7 @@ func openSocketForTargets(ctx context.Context, targets []netip.Addr, port uint16
 		}
 		conn, bindErr := net.ListenUDP(family, nil)
 		if bindErr == nil {
+			tuneClientSocket(conn)
 			return &clientSocket{UDPConn: conn, remote: remote, read: conn.ReadFromUDP, write: func(buf []byte) (int, error) {
 				return conn.WriteToUDPAddrPort(buf, remote)
 			}}, nil
@@ -85,7 +86,21 @@ func openPinned(ctx context.Context, family string, remote netip.AddrPort, nic *
 		p.Conn().Close()
 		return nil, err
 	}
+	tuneClientSocket(p.Conn())
 	return &clientSocket{UDPConn: p.Conn(), remote: remote, read: p.ReadFromPinned, write: func(buf []byte) (int, error) {
 		return p.WriteToPinned(buf, to)
 	}, pinned: p, nic: nic}, nil
+}
+
+// tuneClientSocket raises the kernel UDP buffers used by the client
+// association. The defaults (64 KiB on Windows/Linux) cover only ~50 ms of a
+// 1136-byte, 20 ms stream; bursty arrivals and scheduling stalls then surface
+// as silent receive-buffer drops that look like network loss. Failures are
+// ignored because the OS may cap the request.
+func tuneClientSocket(conn *net.UDPConn) {
+	if conn == nil {
+		return
+	}
+	_ = conn.SetReadBuffer(2 << 20)
+	_ = conn.SetWriteBuffer(1 << 20)
 }
