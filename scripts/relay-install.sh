@@ -163,6 +163,7 @@ ready() {
     systemctl is-active --quiet "$service" || return 1
     current=$(main_pid) || return 1
     [ "${current:-0}" != 0 ] || return 1
+    [ "/proc/$current/exe" -ef "$dir/civlink-relay" ] || return 1
     bound=$(sockets "$port") || return 1
     [ -n "$bound" ] && printf '%s\n' "$bound" | only_pid "$current"
 }

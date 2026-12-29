@@ -54,9 +54,9 @@ try {
     if($LASTEXITCODE -ne 0){throw 'build failed'}
     if((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne '2.0.3.0'){throw 'version mismatch'}
     $docs=@('TESTING.md','CLOUD_UI.md','CLOUD_TRANSPORT_NATIVE.md','CLOUDLAB.md','CVLR_V2.md','NIC_POLICY.md','SERVER_DEPLOY.md','OVERLAY-LICENSES.txt')
-    $files=@('CivLink.exe','CivLink-OverlayTest.exe','hookdll64.dll','CivLinkInject.exe','inject-sha256.txt','overlay.txt','README.md','NOTICE.txt','smoke.txt','selftest.txt')+$docs
+    $files=@('CivLink.exe','CivLink-OverlayTest.exe','hookdll64.dll','CivLinkInject.exe','inject-sha256.txt','overlay.txt','README.md','NOTICE.txt','smoke.txt','selftest.txt','civlink-firewall.ps1')+$docs
     $docPaths=$docs | ForEach-Object { Join-Path 'docs' $_ }
-    Copy-Item -LiteralPath (@('README.md','NOTICE.txt')+$docPaths) -Destination $dest -Force
+    Copy-Item -LiteralPath (@('README.md','NOTICE.txt','scripts/civlink-firewall.ps1')+$docPaths) -Destination $dest -Force
     foreach($test in 'smoke','selftest'){
         $mode="--$test"
         $err=Join-Path $root "build/$test.err"

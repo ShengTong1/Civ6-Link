@@ -280,6 +280,11 @@ int main() {
     rc |= test_parse_mode();
     rc |= test_config_fields();
     rc |= test_resolve_missing();
+    CHECK(!IsPreferredAddress(IpDadStateInvalid));
+    CHECK(!IsPreferredAddress(IpDadStateTentative));
+    CHECK(!IsPreferredAddress(IpDadStateDuplicate));
+    CHECK(!IsPreferredAddress(IpDadStateDeprecated));
+    CHECK(IsPreferredAddress(IpDadStatePreferred));
     rc |= test_resolve_loopback();
     rc |= test_configure_readback();
     rc |= test_send_recv_loopback();

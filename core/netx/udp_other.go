@@ -23,3 +23,7 @@ func (*PinnedConn) WriteToPinned([]byte, *net.UDPAddr) (int, error) {
 func (*PinnedConn) ReadFromPinned([]byte) (int, *net.UDPAddr, error) {
 	return 0, nil, errWindowsNIC
 }
+
+func (*PinnedConn) CheckDestination(*net.UDPAddr) error { return errWindowsNIC }
+
+func (*PinnedConn) Stats() (uint64, uint64, uint64) { return 0, 0, 0 }

@@ -76,15 +76,12 @@ func (p *PinnedConn) WriteToPinned(buf []byte, to *net.UDPAddr) (int, error) {
 	if p.nic == nil {
 		return p.conn.WriteToUDP(buf, to)
 	}
-	if to == nil {
-		return 0, net.InvalidAddrError("missing pinned UDP destination")
+	if err := p.CheckDestination(to); err != nil {
+		return 0, err
 	}
 	index := p.nic.IfIndex4
 	if p.family == 6 {
 		index = p.nic.IfIndex6
-	}
-	if err := checkPinnedRoute(to, p.family, index); err != nil {
-		return 0, err
 	}
 	var storage struct {
 		header wsaCmsgHdr
@@ -112,6 +109,22 @@ func (p *PinnedConn) WriteToPinned(buf []byte, to *net.UDPAddr) (int, error) {
 	}
 	n, _, err := p.conn.WriteMsgUDP(buf, control[:alignCmsg(hdr.Len)], to)
 	return n, err
+}
+
+// CheckDestination preflights a destination without sending a datagram.
+// WriteToPinned repeats the check because routes may change.
+func (p *PinnedConn) CheckDestination(to *net.UDPAddr) error {
+	if p.nic == nil {
+		return nil
+	}
+	if to == nil {
+		return net.InvalidAddrError("missing pinned UDP destination")
+	}
+	index := p.nic.IfIndex4
+	if p.family == 6 {
+		index = p.nic.IfIndex6
+	}
+	return checkPinnedRoute(to, p.family, index)
 }
 
 func alignCmsg(length uintptr) uintptr {

@@ -295,7 +295,7 @@ func (b *Bridge) pumpToRelay(ctx context.Context) {
 		switch f.Kind {
 		case ICRLData:
 			// DLL -> Go: Peer is the destination peer.
-			_ = b.client.SendICV6(f.Peer, f.Channel, f.Payload)
+			b.client.forwardICV6(f)
 		case ICRLDisconnected:
 			// The DLL reports it is disconnecting; stop forwarding.
 			return

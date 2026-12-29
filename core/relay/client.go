@@ -5,8 +5,10 @@ import (
 	"civlink/core/netx"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -22,7 +24,20 @@ type ClientConfig struct {
 	requirePublic             bool
 }
 
+// SocketDiagnostics describes the actual Go UDP leg. A pinned association
+// records its selected source and interface, and drops before CVLR decoding.
+type SocketDiagnostics struct {
+	Remote            netip.AddrPort
+	Source            netip.Addr
+	InterfaceIndex    uint32
+	IngressDropped    uint64
+	IngressReadErrors uint64
+	GameSendErrors    uint64
+	LastGameSendError string
+}
+
 type ClientStats struct {
+	Socket                                                                        SocketDiagnostics
 	Connected                                                                     bool
 	PeerID, HostPeerID, Generation                                                uint32
 	Sent, Received, Invalid, Replay, QueueDropped, ReassemblyExpired, Reconnected uint64
@@ -222,7 +237,7 @@ func (c *Client) establish(ctx context.Context, kind Kind, identity Session, cre
 			a.socket.Close()
 			c.pending = nil
 		}
-		return Session{}, err
+		return Session{}, fmt.Errorf("CVLR v2 handshake with %s: %w", a.socket.remote, err)
 	}
 	c.pending = nil
 	c.mu.Lock()
@@ -593,10 +608,31 @@ func (c *Client) Snapshot() ClientStats {
 	s := c.stats
 	s.Connected = s.Connected && c.statusLocked() == nil
 	s.Queued = len(c.inbox)
+	if socket := c.socket; socket != nil {
+		s.Socket.Remote = socket.remote
+		if socket.pinned != nil {
+			_, s.Socket.IngressDropped, s.Socket.IngressReadErrors = socket.pinned.Stats()
+			s.Socket.Source, s.Socket.InterfaceIndex = socket.nic.IPv4, socket.nic.IfIndex4
+			if socket.remote.Addr().Is6() {
+				s.Socket.Source, s.Socket.InterfaceIndex = socket.nic.IPv6, socket.nic.IfIndex6
+			}
+		}
+	}
 	if c.reassembly != nil {
 		s.ReassemblyExpired += uint64(c.reassembly.ExpiredTotal())
 	}
 	return s
+}
+
+// forwardICV6 records pipe-to-network failures while preserving best-effort
+// delivery of subsequent game datagrams.
+func (c *Client) forwardICV6(f ICRLFrame) {
+	if err := c.SendICV6(f.Peer, f.Channel, f.Payload); err != nil {
+		c.mu.Lock()
+		c.stats.Socket.GameSendErrors++
+		c.stats.Socket.LastGameSendError = err.Error()
+		c.mu.Unlock()
+	}
 }
 
 func (c *Client) maintenance() {

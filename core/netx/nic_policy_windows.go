@@ -50,7 +50,7 @@ func ListSessionAdapters() ([]SessionAdapter, error) {
 				Addr:       ap.Unmap().WithZone(""),
 				PrefixLen:  int(u.OnLinkPrefixLength),
 				DADState:   int(u.DadState),
-				DADOK:      u.DadState != ipDadStateDeprecated && u.DadState != 3, // 3=Duplicate
+				DADOK:      usableDADState(u.DadState),
 				PrefixOrig: int(u.PrefixOrigin),
 				SuffixOrig: int(u.SuffixOrigin),
 			}
@@ -97,3 +97,8 @@ func guidString(p *byte) string {
 	}
 	return strings.ToUpper(strings.TrimSpace(s))
 }
+
+// IP_DAD_STATE constant missing from the vendored Windows bindings.
+const ipDadStatePreferred = 4
+
+func usableDADState(state int32) bool { return state == ipDadStatePreferred }

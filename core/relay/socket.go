@@ -4,6 +4,7 @@ import (
 	"civlink/core/netx"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 )
@@ -13,6 +14,8 @@ type clientSocket struct {
 	remote netip.AddrPort
 	read   func([]byte) (int, *net.UDPAddr, error)
 	write  func([]byte) (int, error)
+	pinned *netx.PinnedConn
+	nic    *netx.ResolvedNIC
 }
 
 func openSocket(ctx context.Context, cfg ClientConfig) (*clientSocket, error) {
@@ -32,15 +35,20 @@ func openSocket(ctx context.Context, cfg ClientConfig) (*clientSocket, error) {
 			return nil, err
 		}
 	}
+	return openSocketForTargets(ctx, targets, uint16(n), cfg.requirePublic, nic)
+}
+
+func openSocketForTargets(ctx context.Context, targets []netip.Addr, port uint16, requirePublic bool, nic *netx.ResolvedNIC) (*clientSocket, error) {
+	var err error
 	for _, target := range targets {
 		target = target.Unmap()
-		if cfg.requirePublic && !publicIP(target) {
+		if requirePublic && !publicIP(target) {
 			continue
 		}
 		if nic != nil && (target.Is4() && !nic.HasIPv4() || target.Is6() && !nic.HasIPv6()) {
 			continue
 		}
-		remote := netip.AddrPortFrom(target, uint16(n))
+		remote := netip.AddrPortFrom(target, port)
 		family := "udp6"
 		if target.Is4() {
 			family = "udp4"
@@ -49,13 +57,13 @@ func openSocket(ctx context.Context, cfg ClientConfig) (*clientSocket, error) {
 			if s, bindErr := openPinned(ctx, family, remote, nic); bindErr == nil {
 				return s, nil
 			} else {
-				err = bindErr
+				err = errors.Join(err, fmt.Errorf("CVLR v2: pinned relay address %s: %w", remote, bindErr))
 			}
 			continue
 		}
 		conn, bindErr := net.ListenUDP(family, nil)
 		if bindErr == nil {
-			return &clientSocket{conn, remote, conn.ReadFromUDP, func(buf []byte) (int, error) {
+			return &clientSocket{UDPConn: conn, remote: remote, read: conn.ReadFromUDP, write: func(buf []byte) (int, error) {
 				return conn.WriteToUDPAddrPort(buf, remote)
 			}}, nil
 		}
@@ -73,7 +81,11 @@ func openPinned(ctx context.Context, family string, remote netip.AddrPort, nic *
 		return nil, err
 	}
 	to := net.UDPAddrFromAddrPort(remote)
-	return &clientSocket{p.Conn(), remote, p.ReadFromPinned, func(buf []byte) (int, error) {
+	if err := p.CheckDestination(to); err != nil {
+		p.Conn().Close()
+		return nil, err
+	}
+	return &clientSocket{UDPConn: p.Conn(), remote: remote, read: p.ReadFromPinned, write: func(buf []byte) (int, error) {
 		return p.WriteToPinned(buf, to)
-	}}, nil
+	}, pinned: p, nic: nic}, nil
 }

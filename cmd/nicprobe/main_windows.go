@@ -262,6 +262,9 @@ func send(conn *netx.PinnedConn, remote *net.UDPAddr, count int, timeout, interv
 	sort.Slice(rtts, func(i, j int) bool { return rtts[i] < rtts[j] })
 	fmt.Printf("result target=%s attempted=%d sent=%d sendErrors=%d recv=%d loss=%s rttMin=%s rttP50=%s rttP95=%s rttMax=%s\n",
 		remote, count, sent, count-sent, len(rtts), loss, percentile(rtts, 0), percentile(rtts, 50), percentile(rtts, 95), percentile(rtts, 100))
+	if len(rtts) == 0 {
+		return fmt.Errorf("no verified replies (%d sent, %d write errors)", sent, count-sent)
+	}
 	return nil
 }
 

@@ -65,6 +65,9 @@ NICPolicy MakeNICPolicy(const std::string &mode, const std::string &adapter_id, 
  */
 ResolvedNIC ResolvePinnedNIC(const NICPolicy &policy);
 
+/* Windows IP_DAD_STATE address eligibility. */
+bool IsPreferredAddress(int dad_state);
+
 /*
  * Configure an already-created UDP socket for a pinned NIC:
  *   - family 4: IP_UNICAST_IF (network-byte-order ifIndex) + IP_PKTINFO on
@@ -75,6 +78,9 @@ bool ConfigureManagedSocket(SOCKET s, int family, const ResolvedNIC &nic, std::s
 
 /* Read back the effective unicast interface index for diagnostics. */
 bool ReadBackUnicastIf(SOCKET s, int family, uint32_t &if_index);
+
+/* Preflight a candidate without sending. SendPinned repeats the route check. */
+bool CheckPinnedDestination(int family, const ResolvedNIC &nic, const sockaddr *to, int tolen);
 
 /*
  * Send one datagram pinned to the selected source/interface using WSASendMsg

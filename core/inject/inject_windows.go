@@ -5,6 +5,7 @@ package inject
 
 import (
 	"civlink/core/icv6frame"
+	"civlink/core/ipc"
 	"civlink/core/netx"
 	"context"
 	"crypto/sha256"
@@ -482,16 +483,70 @@ func Status(ctx context.Context, tool Tool, pid uint32) (bool, error) {
 	return strings.HasPrefix(out, "LOADED"), nil
 }
 
+// preflightNIC checks the selection immediately before injection. The DLL
+// repeats the checks at runtime because the interface can disappear later.
+func preflightNIC(path string) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("读取注入配置失败: %w", err)
+	}
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("解析注入配置失败: %w", err)
+	}
+	if err := cfg.validateNIC(); err != nil {
+		return err
+	}
+	if cfg.NICPolicy != "pinned" || cfg.Transport == "cloud" {
+		return nil
+	}
+	nic, err := netx.ResolveNIC(netx.NICSelection{
+		Mode: netx.NICModePinned, AdapterID: cfg.NICAdapterID, IPv4: cfg.NICIPv4, IPv6: cfg.NICIPv6,
+	})
+	if err != nil {
+		return err
+	}
+	if !nic.HasIPv4() {
+		return errors.New("Native 直连要求所选网卡具有可用 IPv4 地址")
+	}
+	return nil
+}
+
 // Inject loads hookdll64.dll into pid.
 func Inject(ctx context.Context, tool Tool, pid uint32) (string, error) {
+	exe, err := fullImagePath(pid)
+	if err != nil {
+		return err.Error(), err
+	}
+	if err := preflightNIC(ConfigPath(exe)); err != nil {
+		return err.Error(), err
+	}
 	out, err := runTool(ctx, tool, "inject", pidArg(pid), tool.DLL)
 	if err != nil {
 		return out, err
+	}
+	if strings.HasPrefix(out, "ALREADY LOADED") || strings.Contains(out, " already=1") {
+		var reader ipc.StateReader
+		defer reader.Close()
+		snapshot, readErr := reader.Read(pid)
+		if readErr != nil || !currentDLLVersion(snapshot) {
+			message := "???????? DLL ????????????????????"
+			return message, errors.New(message)
+		}
+		return out, nil
 	}
 	if !strings.HasPrefix(out, "INJECT OK") {
 		return out, errors.New("注入未确认: " + out)
 	}
 	return out, nil
+}
+
+// Keep in sync with ICV6_DLL_VERSION in fkhook.cpp.
+func currentDLLVersion(snapshot *ipc.Snapshot) bool {
+	return snapshot != nil && snapshot.DllVersion == (4<<8|2)
 }
 
 // Remove asks the DLL to shut down cleanly and unloads it.

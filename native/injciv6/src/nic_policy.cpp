@@ -162,7 +162,7 @@ static bool find_adapter(const std::string &want_id, FoundAdapter &out) {
             FoundAdapter::U e;
             memset(&e, 0, sizeof(e));
             e.prefix = u->OnLinkPrefixLength;
-            e.dad_ok = (u->DadState != IpDadStateDeprecated && u->DadState != 3 /*Duplicate*/);
+            e.dad_ok = IsPreferredAddress(u->DadState);
             e.temporary = (u->SuffixOrigin == IpSuffixOriginRandom);
             if (u->Address.lpSockaddr->sa_family == AF_INET) {
                 const sockaddr_in *s4 = (const sockaddr_in *)u->Address.lpSockaddr;
@@ -318,6 +318,10 @@ ResolvedNIC ResolvePinnedNIC(const NICPolicy &policy) {
 
 /* ---- socket configuration ---- */
 
+bool IsPreferredAddress(int dad_state) {
+    return dad_state == IpDadStatePreferred;
+}
+
 bool ConfigureManagedSocket(SOCKET s, int family, const ResolvedNIC &nic, std::string &err) {
     if (!nic.valid) {
         err = "网卡未解析";
@@ -422,38 +426,48 @@ static bool pinned_route_matches(SOCKADDR_INET &dest, uint32_t index) {
     return selected >= 0 && selected == longest;
 }
 
-int SendPinned(SOCKET s, int family, const ResolvedNIC &nic, const sockaddr *to, int tolen, const uint8_t *data,
-               int len) {
-    SOCKADDR_INET dest = {};
+static bool pinned_destination(int family, const ResolvedNIC &nic, const sockaddr *to, int tolen,
+                               SOCKADDR_INET &dest) {
     uint32_t index;
     if (nic.valid && to && family == 4 && tolen >= (int)sizeof(sockaddr_in) && to->sa_family == AF_INET &&
         nic.has_ipv4 && nic.if_index4 != 0 && ((const sockaddr_in *)to)->sin_addr.s_addr != INADDR_ANY) {
         dest.Ipv4 = *(const sockaddr_in *)to;
         index = nic.if_index4;
-        tolen = sizeof(dest.Ipv4);
     } else if (nic.valid && to && family == 6 && tolen >= (int)sizeof(sockaddr_in6) && to->sa_family == AF_INET6 &&
                nic.has_ipv6 && nic.if_index6 != 0) {
         dest.Ipv6 = *(const sockaddr_in6 *)to;
         index = nic.if_index6;
-        tolen = sizeof(dest.Ipv6);
         if (IN6_IS_ADDR_V4MAPPED(&dest.Ipv6.sin6_addr) || IN6_IS_ADDR_UNSPECIFIED(&dest.Ipv6.sin6_addr)) {
             WSASetLastError(WSAEINVAL);
-            return SOCKET_ERROR;
+            return false;
         }
         if (dest.Ipv6.sin6_scope_id != 0 && dest.Ipv6.sin6_scope_id != index) {
             WSASetLastError(WSAENETUNREACH);
-            return SOCKET_ERROR;
+            return false;
         }
         if (IN6_IS_ADDR_LINKLOCAL(&dest.Ipv6.sin6_addr) || IN6_IS_ADDR_MC_LINKLOCAL(&dest.Ipv6.sin6_addr) ||
             IN6_IS_ADDR_MC_NODELOCAL(&dest.Ipv6.sin6_addr)) dest.Ipv6.sin6_scope_id = index;
     } else {
         WSASetLastError(WSAEINVAL);
-        return SOCKET_ERROR;
+        return false;
     }
     if (!pinned_route_matches(dest, index)) {
         WSASetLastError(WSAENETUNREACH);
-        return SOCKET_ERROR;
+        return false;
     }
+    return true;
+}
+
+bool CheckPinnedDestination(int family, const ResolvedNIC &nic, const sockaddr *to, int tolen) {
+    SOCKADDR_INET dest = {};
+    return pinned_destination(family, nic, to, tolen, dest);
+}
+
+int SendPinned(SOCKET s, int family, const ResolvedNIC &nic, const sockaddr *to, int tolen, const uint8_t *data,
+               int len) {
+    SOCKADDR_INET dest = {};
+    if (!pinned_destination(family, nic, to, tolen, dest)) return SOCKET_ERROR;
+    tolen = family == 4 ? sizeof(dest.Ipv4) : sizeof(dest.Ipv6);
     load_extensions();
     if (!g_wsasendmsg) {
         WSASetLastError(WSAEOPNOTSUPP);

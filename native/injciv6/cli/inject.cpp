@@ -95,7 +95,7 @@ static int run(int argc, wchar_t **argv) {
         }
         const wchar_t *leaf = wcsrchr(dll, L'\\') ? wcsrchr(dll, L'\\') + 1 : dll;
         if (find_module_handle_from_pid(pid, leaf)) {
-            printf("INJECT OK pid=%lu already=1\n", (unsigned long)pid);
+            printf("ALREADY LOADED pid=%lu runtime-version-unverified\n", (unsigned long)pid);
             return 0;
         }
         if (inject_dll(pid, dll)) {
