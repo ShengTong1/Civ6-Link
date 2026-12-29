@@ -165,3 +165,65 @@ func writeCloudSettings(path string, s cloudSettings) error {
 	}
 	return inject.WriteConfigBytes(path, append(b, '\n'))
 }
+
+func (a *app) loadSettings() {
+	a.cloudSettings = defaultCloudSettings()
+	path, err := cloudSettingsPath()
+	if err == nil {
+		var saved cloudSettings
+		saved, err = readCloudSettings(path)
+		if err == nil {
+			a.cloudSettings = saved
+		}
+	}
+	if err != nil {
+		a.settingsErr = err
+	}
+}
+
+func relayEndpoint(text string) (string, error) {
+	address := strings.TrimSpace(text)
+	if address == "" {
+		return defaultCloudEndpoint, nil
+	}
+	if !validCloudEndpoint(address) {
+		return "", errors.New("请输入中继地址和端口，例如 relay.example.com:34800。")
+	}
+	return address, nil
+}
+
+func (a *app) relayChanged() {
+	if a.ready && a.usingCloud() && a.issue != nil {
+		a.clearStartIssue()
+	}
+}
+func (a *app) relayEdited() {
+	if !a.ready || !a.idle() || !a.usingCloud() || !a.host() {
+		return
+	}
+	address, err := relayEndpoint(a.cloud.relay.Text())
+	if err == nil {
+		err = a.persistRelay(address)
+	}
+	if err != nil {
+		a.issue = err
+		a.render()
+	}
+}
+
+func (a *app) persistRelay(address string) error {
+	if a.cloudSettings.RelayAddr == address && a.settingsErr == nil {
+		return nil
+	}
+	// Updating the endpoint writes only the address and profile.
+	saved := cloudSettings{RelayAddr: address, Profile: a.cloudSettings.Profile}
+	path, err := cloudSettingsPath()
+	if err == nil {
+		err = writeCloudSettings(path, saved)
+	}
+	if err != nil {
+		return &playIssue{"无法保存中继地址，请检查文件权限。", err}
+	}
+	a.cloudSettings, a.settingsErr = saved, nil
+	return nil
+}

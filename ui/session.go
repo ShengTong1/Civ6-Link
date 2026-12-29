@@ -94,10 +94,11 @@ func (a *app) readRequest() (startRequest, error) {
 		}
 		return req, nil
 	}
-	if a.settingsErr != nil {
-		return req, a.settingsErr
+	req.relayAddr, err = relayEndpoint(a.cloud.relay.Text())
+	if err != nil {
+		return req, err
 	}
-	req.relayAddr, req.profile = a.cloudSettings.RelayAddr, a.cloudSettings.Profile
+	req.profile = a.cloudSettings.Profile
 	key, err := parseCredentialHex(strings.TrimSpace(a.cloud.admin.Text()))
 	if err != nil {
 		return req, errors.New("请填写服务器管理员提供的开房密钥。")
@@ -137,6 +138,13 @@ func (a *app) startPlay() {
 		return
 	}
 
+	if req.host {
+		if err := a.persistRelay(req.relayAddr); err != nil {
+			a.message, a.issue = "未开始", err
+			a.render()
+			return
+		}
+	}
 	a.busy = true
 	a.message = "正在连接云中继…"
 	a.render()
@@ -163,6 +171,7 @@ func (a *app) startPlay() {
 }
 
 func (a *app) tick() {
+	a.refreshIdleNIC()
 	if a.busy {
 		return
 	}
@@ -385,21 +394,4 @@ func (a *app) stopPlay() {
 			a.resetChoice()
 		})
 	}()
-}
-
-func lanInvite(sel nicSelection) string {
-	if !sel.IsAuto() {
-		resolved, err := resolveNICSelection(sel)
-		if err != nil || !resolved.HasIPv4() {
-			return ""
-		}
-		return resolved.IPv4.String()
-	}
-	addresses, _ := netx.ListLocalAddrs("", false, "")
-	for _, candidate := range addresses {
-		if candidate.Kind == netx.KindIPv4LAN || candidate.Kind == netx.KindIPv4VLAN {
-			return candidate.Addr.String()
-		}
-	}
-	return ""
 }

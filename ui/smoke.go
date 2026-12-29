@@ -9,7 +9,7 @@ func (a *app) smoke() error {
 	if a.tabs.CurrentIndex() != lanTab || !a.host() || a.usingCloud() || a.stop.Enabled() {
 		return errors.New("局域网首页初始状态错误")
 	}
-	if a.lan.code.Text() != a.nic.address || a.lan.copy.Enabled() != (a.nic.address != "") {
+	if a.nic.copy.Enabled() != (a.nic.address != "") {
 		return errors.New("局域网房主地址未在启动前显示")
 	}
 	a.lan.role.SetCurrentIndex(1)

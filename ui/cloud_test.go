@@ -113,3 +113,22 @@ func TestCloudErrorText(t *testing.T) {
 		}
 	}
 }
+
+func TestPersistRelayRetainsProfile(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	a := &app{cloudSettings: cloudSettings{RelayAddr: defaultCloudEndpoint, Profile: "custom-profile"}}
+	if err := a.persistRelay("relay.example.com:34800"); err != nil {
+		t.Fatal(err)
+	}
+	path, err := cloudSettingsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := readCloudSettings(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Profile != "custom-profile" || got.RelayAddr != "relay.example.com:34800" || got.SaveAdmin || got.Admin != "" {
+		t.Fatal("relay address did not save independently of profile and credentials")
+	}
+}
