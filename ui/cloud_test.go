@@ -4,7 +4,6 @@ import (
 	"civlink/core/relay"
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -91,114 +90,26 @@ func TestParseCredentialHex(t *testing.T) {
 	}
 }
 
-func TestMaskCredentialAndInvite(t *testing.T) {
-	if maskCredential("") != "" {
-		t.Fatal("empty credential should mask to empty")
-	}
-	m := maskCredential(strings.Repeat("a", 64))
-	if strings.Contains(m, "aaaa") || !strings.Contains(m, "64") {
-		t.Fatalf("credential mask leaks or misreports: %q", m)
-	}
-	if maskInvite("") != "" {
-		t.Fatal("empty invite should mask to empty")
-	}
-	inv := maskInvite("CLB3-secretpayload")
-	if strings.Contains(inv, "secretpayload") || !strings.HasPrefix(inv, "CLB3-") {
-		t.Fatalf("invite mask leaks or loses prefix: %q", inv)
-	}
-}
-
-func TestMapCloudError(t *testing.T) {
+func TestCloudErrorText(t *testing.T) {
 	cases := []struct {
 		err  error
-		kind cloudErrorKind
+		want string
 	}{
-		{relay.CodeUnauthorized, cloudErrUnauthorized},
-		{relay.CodeRoomMissing, cloudErrRoomMissing},
-		{relay.CodeExpired, cloudErrExpired},
-		{relay.CodeRoomFull, cloudErrFull},
-		{relay.CodeVersion, cloudErrVersion},
-		{relay.CodeRateLimited, cloudErrRateLimited},
-		{relay.CodeOffline, cloudErrNetwork},
-		{relay.ErrInvite, cloudErrInvite},
-		{context.DeadlineExceeded, cloudErrUnreachable},
-		{errors.New("dial tcp: connection refused"), cloudErrUnreachable},
-		{errors.New("no usable UDP address for the relay"), cloudErrNetwork},
-		{errors.New("something odd"), cloudErrOther},
+		{relay.CodeUnauthorized, "密钥"},
+		{relay.CodeRoomMissing, "不存在"},
+		{relay.CodeExpired, "过期"},
+		{relay.CodeRoomFull, "房间已满"},
+		{relay.CodeVersion, "版本"},
+		{relay.CodeRateLimited, "频繁"},
+		{relay.CodeOffline, "断开"},
+		{relay.ErrInvite, "邀请无效"},
+		{context.DeadlineExceeded, "超时"},
+		{errors.New("no usable UDP address"), "网卡"},
+		{errors.New("private endpoint details"), "无法连接"},
 	}
 	for _, c := range cases {
-		kind, msg := mapCloudError(c.err)
-		if kind != c.kind {
-			t.Errorf("%v: kind=%d want %d", c.err, kind, c.kind)
-		}
-		if msg == "" {
-			t.Errorf("%v: empty message", c.err)
+		if text := cloudErrorText(c.err); !strings.Contains(text, c.want) || strings.Contains(text, "private endpoint details") {
+			t.Errorf("%v: got %q, want text containing %q", c.err, text, c.want)
 		}
 	}
-	if kind, msg := mapCloudError(nil); kind != cloudErrNone || msg != "" {
-		t.Fatal("nil error should map to none")
-	}
 }
-
-func TestCloudConfigRequiresTransport(t *testing.T) {
-	c := &cloudPanel{}
-	if _, err := c.cloudConfig(true); err == nil {
-		t.Fatal("cloudConfig without transport must fail")
-	}
-}
-
-func TestCloudPanelStatusText(t *testing.T) {
-	c := &cloudPanel{state: cloudIdle}
-	if !strings.Contains(c.statusText(), "未连接") {
-		t.Fatalf("idle status: %q", c.statusText())
-	}
-	c.state = cloudConnected
-	c.role = cloudRoleHost
-	c.session = relay.Session{PeerID: 1}
-	if !strings.Contains(c.statusText(), "已连接") || !strings.Contains(c.statusText(), "房主") {
-		t.Fatalf("connected status: %q", c.statusText())
-	}
-	c.role = cloudRoleGuest
-	c.session = relay.Session{PeerID: 5}
-	if !strings.Contains(c.statusText(), "客机") {
-		t.Fatalf("guest status: %q", c.statusText())
-	}
-	c.state = cloudError
-	c.lastErr = "boom"
-	if !strings.Contains(c.statusText(), "出错") {
-		t.Fatalf("error status: %q", c.statusText())
-	}
-}
-
-func TestCloudActiveAndStop(t *testing.T) {
-	a := &app{ctx: context.Background()}
-	if a.cloudActive() {
-		t.Fatal("fresh app should have no cloud session")
-	}
-	if !a.stopCloudSession() {
-		t.Fatal("stopCloudSession with no session should succeed")
-	}
-	// A panel with a client pointer counts as active.
-	a.cloud.client = &relay.Client{}
-	if !a.cloudActive() {
-		t.Fatal("client should mark active")
-	}
-	// Clear without invoking the relay client teardown (a zero Client is not a
-	// live session); this only checks the active predicate.
-	a.cloud.mu.Lock()
-	a.cloud.client = nil
-	a.cloud.mu.Unlock()
-	if a.cloudActive() {
-		t.Fatal("cleared session should be inactive")
-	}
-}
-
-func TestCloudRoleDefaultHost(t *testing.T) {
-	a := &app{ctx: context.Background()}
-	a.initCloud() // no widgets: sets defaults only
-	if a.cloud.role != cloudRoleHost {
-		t.Fatalf("default role should be host, got %d", a.cloud.role)
-	}
-}
-
-var _ = os.Getenv

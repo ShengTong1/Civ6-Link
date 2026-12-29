@@ -21,8 +21,8 @@ func TestCloudConfigFromTransport(t *testing.T) {
 	}
 	defer tr.Close()
 
-	c := &cloudPanel{transport: tr, role: cloudRoleHost}
-	cfg, err := c.cloudConfig(true)
+	sel := nicSelection{Mode: "pinned", AdapterID: "{GUID}"}
+	cfg, err := buildCloudInjectConfig(true, tr.Params(), sel)
 	if err != nil {
 		t.Fatalf("cloudConfig: %v", err)
 	}
@@ -30,13 +30,13 @@ func TestCloudConfigFromTransport(t *testing.T) {
 		cfg.RelayLocalNonce != params.NonceHex() || cfg.RelayGeneration != 3 || cfg.RelayBrokerPID != uint32(os.Getpid()) {
 		t.Fatalf("cloud config mismatch: %+v", cfg)
 	}
-	if cfg.EnableP2P {
+	if cfg.NICAdapterID != sel.AdapterID || cfg.EnableP2P {
 		t.Fatal("cloud config must disable P2P")
 	}
 
 	// Guest role maps to client.
-	c.role = cloudRoleGuest
-	cfg, err = c.cloudConfig(false)
+
+	cfg, err = buildCloudInjectConfig(false, tr.Params(), sel)
 	if err != nil || cfg.Role != "client" {
 		t.Fatalf("guest config: %+v %v", cfg, err)
 	}

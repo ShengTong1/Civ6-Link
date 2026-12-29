@@ -14,7 +14,7 @@ import (
 func main() {
 	runtime.LockOSThread()
 	test := flag.Bool("selftest", false, "运行本机 UDP 和覆盖网自测并退出")
-	demo := flag.Bool("demo", false, "以示例数据打开玩家页")
+	flag.Bool("demo", false, "兼容旧版启动参数")
 	smoke := flag.Bool("smoke", false, "隐藏窗口并自测桌面控件")
 	flag.Parse()
 	if *test {
@@ -26,7 +26,7 @@ func main() {
 		}
 		return
 	}
-	if e := ui.Run(*demo, *smoke); e != nil {
+	if e := ui.Run(*smoke); e != nil {
 		if *smoke {
 			fmt.Fprintln(os.Stderr, e)
 		} else {

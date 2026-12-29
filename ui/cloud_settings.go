@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 // cloudSettings is the persisted cloud-relay configuration. The admin credential
@@ -166,40 +165,3 @@ func writeCloudSettings(path string, s cloudSettings) error {
 	}
 	return inject.WriteConfigBytes(path, append(b, '\n'))
 }
-
-// maskCredential renders a credential for display without revealing it: it shows
-// only the length and a fixed mask. Empty input yields an empty string.
-func maskCredential(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	return strings.Repeat("•", 8) + "（已隐藏，" + itoa(len(s)) + " 字符）"
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
-}
-
-// maskInvite renders an invite for display without revealing its join capability.
-func maskInvite(code string) string {
-	code = strings.TrimSpace(code)
-	if code == "" {
-		return ""
-	}
-	prefix := ""
-	if i := strings.IndexByte(code, '-'); i >= 0 {
-		prefix = code[:i+1]
-	}
-	return prefix + strings.Repeat("•", 12) + "（已隐藏，" + itoa(len(code)) + " 字符）"
-}
-
-var _ = unicode.IsSpace

@@ -1,0 +1,404 @@
+package ui
+
+import (
+	"civlink/core/inject"
+	"civlink/core/ipc"
+	"civlink/core/netx"
+	"civlink/core/relay"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+const maxInviteInput = 2048
+
+type startRequest struct {
+	host, cloud        bool
+	nic                nicSelection
+	relayAddr, profile string
+	admin              relay.Credential
+	invite             relay.Invite
+	direct             inject.Config
+}
+
+type playSession struct {
+	request      startRequest
+	client       *relay.Client
+	invite       string
+	game         inject.Game
+	process      windows.Handle
+	transport    *relay.LocalTransport
+	cancelBridge context.CancelFunc
+	retry        bool
+}
+
+type playIssue struct {
+	text  string
+	cause error
+}
+
+func (e *playIssue) Error() string { return e.text }
+func (e *playIssue) Unwrap() error { return e.cause }
+
+func issueDetails(err error) string {
+	var issue *playIssue
+	if errors.As(err, &issue) && issue.cause != nil {
+		detail := []rune(issue.cause.Error())
+		if len(detail) > 360 {
+			detail = append(detail[:360], '…')
+		}
+		return issue.text + "\n\n" + string(detail)
+	}
+	return err.Error()
+}
+
+func (a *app) readRequest() (startRequest, error) {
+	req := startRequest{host: a.host(), cloud: a.usingCloud()}
+	sel, err := loadNICSelection(nicConfigPath())
+	if err != nil {
+		return req, err
+	}
+	resolved, err := resolveNICSelection(sel)
+	if err != nil {
+		return req, &playIssue{"所选网卡不可用，请在设置中重选。", err}
+	}
+	req.nic = sel
+	if !req.cloud {
+		if resolved != nil && !resolved.HasIPv4() {
+			return req, errors.New("所选网卡没有可用于局域网联机的 IPv4 地址，请重选。")
+		}
+		req.direct = inject.DefaultConfig()
+		if req.host {
+			req.direct.Role = "host"
+		} else {
+			host, err := netx.ParseHostInput(a.code.Text())
+			if err != nil {
+				return req, errors.New("请粘贴房主发来的地址或地址邀请码。")
+			}
+			req.direct.Role, req.direct.HostAddress, req.direct.HostPort = "client", host.Host, uint16(host.Port)
+		}
+		applyNICToInjectConfig(&req.direct, sel)
+		return req, req.direct.Validate()
+	}
+
+	if !req.host {
+		req.invite, err = relay.DecodeInvite(strings.TrimSpace(a.code.Text()))
+		if err != nil {
+			return req, errors.New("邀请无效，请向房主索取完整的新邀请。")
+		}
+		return req, nil
+	}
+	if a.settingsErr != nil {
+		return req, a.settingsErr
+	}
+	req.relayAddr, req.profile = a.cloudSettings.RelayAddr, a.cloudSettings.Profile
+	key, err := parseCredentialHex(strings.TrimSpace(a.admin.Text()))
+	if err != nil {
+		return req, errors.New("请填写服务器管理员提供的开房密钥。")
+	}
+	req.admin = relay.Credential(key)
+	return req, nil
+}
+
+func (a *app) startPlay() {
+	if a.busy || a.armed {
+		return
+	}
+	a.issue = nil
+	a.feedback.SetText("")
+	if a.session != nil {
+		if a.session.retry {
+			a.session.retry = false
+			a.armed = true
+			a.message = "等待游戏启动"
+			a.render()
+			a.tick()
+		}
+		return
+	}
+	req, err := a.readRequest()
+	if err != nil {
+		a.message, a.issue = "未开始", err
+		a.render()
+		return
+	}
+	if !req.cloud {
+		a.pending = req
+		a.armed = true
+		a.message = "等待游戏启动"
+		a.render()
+		a.tick()
+		return
+	}
+
+	a.busy = true
+	a.message = "正在连接云中继…"
+	a.render()
+	go func() {
+		session, err := connectCloud(a.ctx, req)
+		a.post(func() {
+			a.busy = false
+			if err != nil {
+				msg := cloudErrorText(err)
+				a.message, a.issue = "未开始", &playIssue{msg, err}
+				a.render()
+				return
+			}
+			a.session = session
+			if req.host {
+				a.code.SetText(session.invite)
+			}
+			a.armed = true
+			a.message = "已连接中继，等待游戏启动"
+			a.render()
+			a.tick()
+		})
+	}()
+}
+
+func (a *app) tick() {
+	if a.busy {
+		return
+	}
+	s := a.session
+	if s != nil && s.process != 0 && !gameRunning(s.process) {
+		s.releaseGame()
+		s.retry = false
+		a.armed = true
+		a.issue = nil
+	}
+	if a.armed {
+		g, err := inject.FindGame()
+		if err != nil {
+			if !strings.HasPrefix(err.Error(), "未检测到") {
+				a.armed = false
+				if s != nil {
+					s.retry = true
+				}
+				a.message, a.issue = "无法准备游戏", &playIssue{"请确认只打开了一个游戏窗口。", err}
+				a.render()
+				return
+			}
+			message := "等待游戏启动"
+			if s != nil && s.client != nil {
+				message = "已连接中继，等待游戏启动"
+				if !s.client.Snapshot().Connected {
+					message = "正在重新连接云中继…"
+				}
+			}
+			if message != a.message {
+				a.message = message
+				a.render()
+			}
+			return
+		}
+		if s == nil {
+			s = &playSession{request: a.pending}
+		}
+		a.attach(s, g)
+		return
+	}
+	if s != nil && s.process != 0 && a.issue == nil && s.client != nil {
+		message := "已连接，可以进入游戏"
+		if !s.client.Snapshot().Connected {
+			message = "正在重新连接云中继…"
+		}
+		if message != a.message {
+			a.message = message
+			a.render()
+		}
+	}
+}
+
+func (a *app) attach(s *playSession, game inject.Game) {
+	a.armed = false
+	a.busy = true
+	a.message = "正在准备游戏…"
+	a.render()
+	go func() {
+		err := s.attachGame(a.ctx, game)
+		a.post(func() {
+			a.busy = false
+			if err != nil {
+				a.message, a.issue = "游戏准备失败", err
+				if a.session != nil || s.process != 0 {
+					a.session = s
+					s.retry = s.process == 0
+				}
+			} else {
+				a.session = s
+				a.message = "已连接，可以进入游戏"
+				a.feedback.SetText("在游戏中打开「多人模式 → 局域网」。")
+				if s.request.host && !s.request.cloud {
+					a.code.SetText(lanInvite(s.request.nic))
+					if a.code.Text() == "" {
+						a.feedback.SetText("请把同一网络中的本机地址发给好友。")
+					} else {
+						a.feedback.SetText("复制地址给好友，并在游戏的局域网里建房。")
+					}
+				}
+			}
+			a.render()
+		})
+	}()
+}
+
+func (s *playSession) attachGame(parent context.Context, game inject.Game) error {
+	if !ipc.IsAdmin() {
+		return errors.New("请关闭 CivLink，再以管理员身份打开以连接游戏。")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return &playIssue{"无法找到 CivLink 程序。", err}
+	}
+	tool := inject.Tools(exe)
+	if err = tool.VerifyChecksums(); err != nil {
+		return &playIssue{"游戏连接组件缺失或损坏，请重新解压发行包。", err}
+	}
+	process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, game.PID)
+	if err != nil {
+		return &playIssue{"无法访问游戏，请重启游戏后重试。", err}
+	}
+	defer func() {
+		if s.process == 0 {
+			windows.CloseHandle(process)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(parent, 40*time.Second)
+	defer cancel()
+	loaded, err := inject.Status(ctx, tool, game.PID)
+	if err != nil || loaded {
+		if loaded {
+			return errors.New("游戏已接入其他联机会话，请重启游戏。")
+		}
+		return &playIssue{"无法确认游戏状态，请重启游戏。", err}
+	}
+	cfg := s.request.direct
+	if s.client != nil {
+		cfg, err = s.prepareBridge(parent, game)
+	}
+	if err == nil {
+		err = inject.WriteConfig(inject.ConfigPath(game.Exe), cfg)
+	}
+	if err != nil {
+		s.closeBridge()
+		return &playIssue{"无法准备游戏连接，请重启游戏后重试。", err}
+	}
+	if !gameRunning(process) {
+		s.closeBridge()
+		return errors.New("游戏已关闭，请重新启动后重试。")
+	}
+	out, err := inject.Inject(ctx, tool, game.PID)
+	if err != nil {
+		// An interrupted helper can leave the module loaded. Keep ownership
+		// until it is confirmed unloaded, so Stop can finish the cleanup.
+		statusCtx, stop := context.WithTimeout(parent, 5*time.Second)
+		defer stop()
+		loaded, statusErr := inject.Status(statusCtx, tool, game.PID)
+		if !gameRunning(process) || (!loaded && statusErr == nil) {
+			s.closeBridge()
+		} else {
+			s.game, s.process = game, process
+		}
+		return &playIssue{"无法连接游戏，请重启游戏后重试。", fmt.Errorf("%w (%s)", err, out)}
+	}
+	s.game, s.process = game, process
+	return nil
+}
+
+func gameRunning(handle windows.Handle) bool {
+	wait, err := windows.WaitForSingleObject(handle, 0)
+	return err != nil || wait != windows.WAIT_OBJECT_0
+}
+
+func (s *playSession) releaseGame() {
+	s.closeBridge()
+	windows.CloseHandle(s.process)
+	s.game, s.process = inject.Game{}, 0
+}
+
+func (s *playSession) stop(parent context.Context) error {
+	if s.process != 0 {
+		if gameRunning(s.process) {
+			exe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			tool := inject.Tools(exe)
+			ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+			defer cancel()
+			if _, err := inject.Remove(ctx, tool, s.game.PID); err != nil && gameRunning(s.process) {
+				loaded, statusErr := inject.Status(ctx, tool, s.game.PID)
+				if loaded || statusErr != nil {
+					return err
+				}
+			}
+		}
+		s.releaseGame()
+	}
+	if s.client != nil {
+		if s.request.host {
+			_ = s.client.EndRoom()
+		} else {
+			_ = s.client.Leave()
+		}
+		s.client.Close()
+	}
+	return nil
+}
+
+func (a *app) stopPlay() {
+	if a.busy {
+		return
+	}
+	a.armed = false
+	a.pending = startRequest{}
+	if a.session == nil {
+		a.resetChoice()
+		return
+	}
+	s := a.session
+	a.busy = true
+	a.message, a.issue = "正在停止联机…", nil
+	a.render()
+	go func() {
+		err := s.stop(a.ctx)
+		a.post(func() {
+			a.busy = false
+			if err != nil {
+				a.closing = false
+				a.message, a.issue = "联机尚未停止", &playIssue{"请先退出文明 VI，再点停止联机。", err}
+				a.render()
+				return
+			}
+			a.session = nil
+			if a.closing {
+				a.mw.Close()
+				return
+			}
+			a.resetChoice()
+		})
+	}()
+}
+
+func lanInvite(sel nicSelection) string {
+	if !sel.IsAuto() {
+		resolved, err := resolveNICSelection(sel)
+		if err != nil || !resolved.HasIPv4() {
+			return ""
+		}
+		return resolved.IPv4.String()
+	}
+	addresses, _ := netx.ListLocalAddrs("", false, "")
+	for _, candidate := range addresses {
+		if candidate.Kind == netx.KindIPv4LAN || candidate.Kind == netx.KindIPv4VLAN {
+			return candidate.Addr.String()
+		}
+	}
+	return ""
+}

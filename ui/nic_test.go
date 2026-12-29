@@ -2,10 +2,10 @@ package ui
 
 import (
 	"civlink/core/inject"
-	"civlink/core/ipc"
 	"civlink/core/netx"
-	"net/netip"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -38,15 +38,15 @@ func TestNICSelectionPinnedApplied(t *testing.T) {
 func TestNICSelectionPersist(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nic.json")
 	// Missing file -> auto.
-	if s := loadNICSelection(path); !s.IsAuto() {
+	if s, err := loadNICSelection(path); err != nil || !s.IsAuto() {
 		t.Fatalf("missing file must load auto, got %+v", s)
 	}
 	sel := nicSelection{Mode: "pinned", AdapterID: "{G}", IPv4: "10.0.0.5"}
 	if err := saveNICSelection(path, sel); err != nil {
 		t.Fatal(err)
 	}
-	got := loadNICSelection(path)
-	if got.Mode != "pinned" || got.AdapterID != "{G}" || got.IPv4 != "10.0.0.5" {
+	got, err := loadNICSelection(path)
+	if err != nil || got.Mode != "pinned" || got.AdapterID != "{G}" || got.IPv4 != "10.0.0.5" {
 		t.Fatalf("roundtrip mismatch: %+v", got)
 	}
 }
@@ -65,59 +65,27 @@ func TestResolveNICSelectionMissingAdapter(t *testing.T) {
 	}
 }
 
+func TestNICSelectionCorruptCanBeReset(t *testing.T) {
+	for _, contents := range []string{"{", "null", "[]", "{\"mode\":\"bad\"}", "{\"mode\":\"pinned\"}", "{\"mode\":\"pinned\",\"adapter_id\":\"{GUID}\",\"ipv4\":\"::1\"}"} {
+		path := filepath.Join(t.TempDir(), "nic.json")
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadNICSelection(path); err == nil || !strings.Contains(err.Error(), "损坏") {
+			t.Fatalf("accepted corrupt config %s: %v", contents, err)
+		}
+		if err := saveNICSelection(path, nicSelection{}); err != nil {
+			t.Fatal(err)
+		}
+		if sel, err := loadNICSelection(path); err != nil || !sel.IsAuto() {
+			t.Fatalf("reset failed: %+v %v", sel, err)
+		}
+	}
+}
+
 func TestNICOptionLabel(t *testing.T) {
-	a := netx.SessionAdapter{
-		Name: "以太网", Desc: "Intel I219", Up: true, Virtual: false,
-		Addrs: []netx.SessionAddr{
-			{Addr: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, DADOK: true},
-			{Addr: netip.MustParseAddr("fe80::1"), PrefixLen: 64, DADOK: true},
-		},
+	adapter := netx.SessionAdapter{Name: "以太网", Desc: "Intel I219"}
+	if label := nicOptionLabel(adapter); label != "以太网（不可用）" {
+		t.Fatalf("unexpected label: %q", label)
 	}
-	lbl := nicOptionLabel(a)
-	for _, want := range []string{"以太网", "Intel I219", "v4:192.168.1.10", "v6:fe80::1"} {
-		if !contains(lbl, want) {
-			t.Fatalf("label %q missing %q", lbl, want)
-		}
-	}
-	// Virtual adapter marked.
-	a.Virtual = true
-	a.VirtualName = "Tailscale"
-	if !contains(nicOptionLabel(a), "虚拟卡:Tailscale") {
-		t.Fatalf("virtual tag missing: %q", nicOptionLabel(a))
-	}
-	// Down adapter marked.
-	a.Up = false
-	if !contains(nicOptionLabel(a), "未启用") {
-		t.Fatalf("down tag missing: %q", nicOptionLabel(a))
-	}
-}
-
-func TestNICStatusText(t *testing.T) {
-	if s := nicStatusText(nil); !contains(s, "等待注入") {
-		t.Fatalf("nil view should show unavailable state: %q", s)
-	}
-	v := &ipc.Snapshot{NICMode: 1, NICStatus: 1, NICIfIndex4: 5, NICIfIndex6: 6, NICDrops: 3}
-	s := nicStatusText(v)
-	for _, want := range []string{"固定", "已生效", "if4=5", "丢弃=3"} {
-		if !contains(s, want) {
-			t.Fatalf("status %q missing %q", s, want)
-		}
-	}
-	v.NICStatus = 2
-	if !contains(nicStatusText(v), "失败") {
-		t.Fatalf("failed status not shown: %q", nicStatusText(v))
-	}
-}
-
-func contains(s, sub string) bool {
-	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
-}
-
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
 }
