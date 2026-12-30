@@ -113,6 +113,47 @@ func (s *Server) Snapshot() ServerStats {
 	return stats
 }
 
+// AdminSnapshot copies a consistent, read-only view of the server state under
+// s.mu. The returned value owns all its memory; callers encode it after the
+// lock is released. It deliberately carries no credential, key or address.
+func (s *Server) AdminSnapshot(now time.Time) AdminSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap := AdminSnapshot{
+		Now: now, Stats: s.stats, Limits: AdminLimits{
+			MaxRooms: s.cfg.MaxRooms, MaxMembers: s.cfg.MaxMembers, RoomCapacity: s.cfg.RoomCapacity,
+			RoomPPS: s.cfg.RoomPPS, RoomBPS: s.cfg.RoomBPS,
+			RoomTTL: s.cfg.RoomTTL, InviteTTL: s.cfg.InviteTTL,
+			IdleTimeout: s.cfg.IdleTimeout, ResumeGrace: s.cfg.ResumeGrace,
+		},
+	}
+	snap.Stats.Rooms, snap.Stats.Members, snap.Stats.Online = len(s.rooms), s.members, len(s.byAddr)
+	if n := len(s.rooms); n > 0 {
+		snap.Rooms = make([]AdminRoom, 0, n)
+	}
+	for _, r := range s.rooms {
+		room := AdminRoom{
+			ID: r.id, Epoch: r.epoch, ExpiresAt: r.expires, InviteExpiresAt: r.inviteExpires,
+			State: AdminRoomActive, Capacity: s.cfg.RoomCapacity, RoomTTL: s.cfg.RoomTTL,
+			Members: make([]AdminMember, 0, len(r.members)),
+		}
+		for _, m := range r.members {
+			online := m.addr.IsValid() && now.Before(m.lastSeen.Add(s.cfg.IdleTimeout))
+			idle := m.lastSeen.Add(s.cfg.IdleTimeout)
+			member := AdminMember{
+				PeerID: m.id, Host: m.id == hostPeerID, Online: online, LastSeen: m.lastSeen,
+				Generation: m.generation, IdleDeadlineAt: idle, ExpiresAt: idle.Add(s.cfg.ResumeGrace),
+			}
+			if online {
+				room.Online++
+			}
+			room.Members = append(room.Members, member)
+		}
+		snap.Rooms = append(snap.Rooms, room)
+	}
+	return snap
+}
+
 // handleUDP performs bounded processing without holding the room lock when writing.
 func (s *Server) handleUDP(conn *net.UDPConn, raw []byte, from *net.UDPAddr, now time.Time) {
 	s.mu.Lock()

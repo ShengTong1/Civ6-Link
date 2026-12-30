@@ -20,6 +20,7 @@ var version = "dev" // Set by the release build.
 
 type settings struct {
 	relayBind   string
+	adminListen string
 	showVersion bool
 	cloud       cloudrelay.ServerConfig
 }
@@ -29,6 +30,7 @@ func parseArgs(args []string, output io.Writer) (settings, error) {
 	flags := flag.NewFlagSet("civlink-relay", flag.ContinueOnError)
 	flags.SetOutput(output)
 	flags.StringVar(&cfg.relayBind, "relay-bind", cloudrelay.DefaultBind, "CVLR v2 UDP IP:port")
+	flags.StringVar(&cfg.adminListen, "admin-listen", "", "loopback IP:port for the read-only management interface (default off)")
 	flags.IntVar(&cfg.cloud.MaxRooms, "cloud-rooms", 64, "maximum concurrent cloud rooms")
 	flags.IntVar(&cfg.cloud.MaxMembers, "cloud-members", 512, "maximum cloud members including reconnect reservations")
 	flags.IntVar(&cfg.cloud.RoomCapacity, "cloud-room-capacity", 16, "maximum cloud members per room")
@@ -52,6 +54,11 @@ func parseArgs(args []string, output io.Writer) (settings, error) {
 	}
 	if _, err := netip.ParseAddrPort(cfg.relayBind); err != nil {
 		return cfg, errors.New("--relay-bind requires an IP and numeric port in 0..65535")
+	}
+	if cfg.adminListen != "" {
+		if _, err := cloudrelay.AdminLocalAddr(cfg.adminListen); err != nil {
+			return cfg, err
+		}
 	}
 	return cfg, nil
 }
@@ -77,6 +84,23 @@ func serve(ctx context.Context, cfg settings, logger *slog.Logger) error {
 	defer listener.Close()
 	logger.Info("listening", "version", version, "relay_udp", listener.LocalAddr().String(),
 		"cloud_v2", "plaintext, unencrypted / 明文未加密")
+	var admin *cloudrelay.AdminServer
+	if cfg.adminListen != "" {
+		admin, err = cloud.ListenAdmin(cfg.adminListen, cloudrelay.AdminOptions{Version: version, Audit: logger})
+		if err != nil {
+			return fmt.Errorf("listen management interface: %w", err)
+		}
+		logger.Info("management interface listening", "admin_http", admin.LocalAddr().String(), "read_only", true)
+	}
+	stopAdmin := func() {
+		if admin == nil {
+			return
+		}
+		shutdown, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = admin.Close(shutdown)
+	}
+	defer stopAdmin()
 
 	logStats := func(message string) {
 		logger.Info(message, "cloud_v2", cloud.Snapshot())
@@ -87,6 +111,7 @@ func serve(ctx context.Context, cfg settings, logger *slog.Logger) error {
 		select {
 		case <-ctx.Done():
 			listener.Close()
+			stopAdmin()
 			logStats("stopped")
 			return nil
 		case <-listener.Done():
@@ -98,6 +123,9 @@ func serve(ctx context.Context, cfg settings, logger *slog.Logger) error {
 }
 
 func run() int {
+	if len(os.Args) > 1 && os.Args[1] == "rooms" {
+		return runRooms(os.Args[2:], os.Stdout, os.Stderr)
+	}
 	cfg, err := parseArgs(os.Args[1:], os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
