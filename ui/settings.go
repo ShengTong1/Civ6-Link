@@ -33,6 +33,11 @@ func (a *app) toggleSettings() { a.showSettings(!a.settings.drawer.Visible()) }
 
 func (a *app) showSettings(open bool) {
 	p := &a.settings
+	if a.about.open {
+		// The about page and the settings drawer share the main area; leaving
+		// the about page first keeps the button captions consistent.
+		a.closeAbout()
+	}
 	if open && a.idle() && !p.checking {
 		a.refreshNICOptions()
 	}

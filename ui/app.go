@@ -42,7 +42,9 @@ type app struct {
 	nic                       lanNICPanel
 	nic6                      ipv6NICPanel
 	settings                  settingsPanel
+	about                     aboutPanel
 	settingsButton, stop      *walk.PushButton
+	aboutButton               *walk.PushButton
 	detailsRow                *walk.Composite
 	status, problem, feedback *walk.Label
 
@@ -79,11 +81,13 @@ func Run(smoke bool) error {
 		Background: SolidColorBrush{Color: walk.RGB(248, 250, 252)}, Layout: VBox{Spacing: 8},
 		Children: []Widget{
 			bar(heading("CivLink", 19), note("文明 VI 联机助手"), HSpacer{},
+				PushButton{AssignTo: &a.aboutButton, Text: "关于", OnClicked: a.toggleAbout},
 				PushButton{AssignTo: &a.settingsButton, Text: "⚙ 设置", OnClicked: a.toggleSettings}),
 			TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []TabPage{
 				a.playPage(&a.lan, lanTab), a.playPage(&a.ipv6, ipv6Tab), a.playPage(&a.cloud, cloudTab),
 			}},
 			a.settingsDrawer(),
+			a.aboutPage(),
 			Composite{AssignTo: &a.detailsRow, Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
 				Label{AssignTo: &a.problem, TextColor: warning, EllipsisMode: EllipsisEnd},
 				HSpacer{}, PushButton{Text: "查看原因", OnClicked: a.showIssue},
@@ -103,6 +107,10 @@ func Run(smoke bool) error {
 	defer a.mw.Dispose()
 	a.ready = true
 	a.tabs.CurrentIndexChanged().Attach(a.tabChanged)
+	polishNICTable(a.nic.table)
+	polishNICTable(a.nic6.table)
+	a.about.mount(a)
+	a.about.updateVersion()
 	a.resetChoice()
 	a.refreshNICOptions()
 	a.refreshIPv6NICOptions()
@@ -165,15 +173,13 @@ func (a *app) playPage(p *playControls, tab int) TabPage {
 			}},
 		)
 	} else if ipv6 {
-		rows = append(rows,
-			a.ipv6NICRow(),
-			Label{AssignTo: &a.nic6.note, Visible: false, TextColor: warning, EllipsisMode: EllipsisEnd},
-		)
+		rows = append(rows, a.ipv6NICRow()...)
+		rows = append(rows, a.nicCopyRow(&a.nic6.copy, a.copyIPv6Address))
+		rows = append(rows, Label{AssignTo: &a.nic6.note, Visible: false, TextColor: warning, EllipsisMode: EllipsisEnd})
 	} else {
-		rows = append(rows,
-			a.lanNICRow(),
-			Label{AssignTo: &a.nic.note, Visible: false, TextColor: warning, EllipsisMode: EllipsisEnd},
-		)
+		rows = append(rows, a.lanNICRow()...)
+		rows = append(rows, a.nicCopyRow(&a.nic.copy, a.copyInvite))
+		rows = append(rows, Label{AssignTo: &a.nic.note, Visible: false, TextColor: warning, EllipsisMode: EllipsisEnd})
 	}
 	codeFields := []Widget{
 		Label{AssignTo: &p.codeLabel, MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}},
@@ -198,9 +204,13 @@ func (a *app) playPage(p *playControls, tab int) TabPage {
 }
 
 // nicRowTable builds the shared three-column adapter table. The LAN and IPv6
-// tabs use the same widths, label column and action slot so switching tabs or
-// host/guest roles never shifts the table horizontally.
-func nicRowTable(caption **walk.Label, table **walk.TableView, model walk.TableModel, onSelect func(), copyBtn **walk.PushButton, copyText string, onCopy func(), addrTitle string) Composite {
+// tabs use the same widths and label column so switching tabs or host/guest
+// roles never shifts the table horizontally. The "复制地址" button no longer
+// shares the table's row: a fixed 90px action slot beside the table squeezed
+// the "使用网卡" label and clipped the rows (owner screenshots 02-lan-host.png
+// and 03-ipv6-host.png). It now lives on its own row below the table, right
+// aligned above "开始联机" (see nicCopyRow).
+func nicRowTable(caption **walk.Label, table **walk.TableView, model walk.TableModel, onSelect func(), addrTitle string) Composite {
 	return bar(
 		Label{AssignTo: caption, Text: "使用网卡", MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}, Alignment: AlignHNearVNear},
 		TableView{
@@ -214,20 +224,25 @@ func nicRowTable(caption **walk.Label, table **walk.TableView, model walk.TableM
 				{Title: "优先级", Width: 70},
 			},
 		},
-		// Keep the action slot even in guest mode, where the copy button is hidden.
-		Composite{MinSize: Size{Width: 90}, MaxSize: Size{Width: 90}, Alignment: AlignHNearVNear,
-			Layout: HBox{MarginsZero: true}, Children: []Widget{
-				PushButton{AssignTo: copyBtn, Text: copyText, MinSize: Size{Width: 90}, OnClicked: onCopy},
-			}},
 	)
 }
 
-func (a *app) lanNICRow() Composite {
-	return nicRowTable(&a.nic.caption, &a.nic.table, &a.nic.model, a.chooseNIC, &a.nic.copy, "复制地址", a.copyInvite, "IPv4 地址")
+// nicCopyRow is the standalone row that holds the host's "复制地址" button.
+// It keeps the same 90px button width and right alignment as the guest's
+// 粘贴 button, so host and guest rows line up. The row keeps its height in
+// guest mode (button hidden) so switching roles never makes the card jump.
+func (a *app) nicCopyRow(copyBtn **walk.PushButton, onCopy func()) Composite {
+	return bar(HSpacer{}, Composite{MinSize: Size{Width: 90}, MaxSize: Size{Width: 90}, Layout: HBox{MarginsZero: true}, Children: []Widget{
+		PushButton{AssignTo: copyBtn, Text: "复制地址", MinSize: Size{Width: 90}, OnClicked: onCopy},
+	}})
 }
 
-func (a *app) ipv6NICRow() Composite {
-	return nicRowTable(&a.nic6.caption, &a.nic6.table, &a.nic6.model, a.chooseIPv6NIC, &a.nic6.copy, "复制地址", a.copyIPv6Address, "IPv6 地址")
+func (a *app) lanNICRow() []Widget {
+	return []Widget{nicRowTable(&a.nic.caption, &a.nic.table, &a.nic.model, a.chooseNIC, "IPv4 地址")}
+}
+
+func (a *app) ipv6NICRow() []Widget {
+	return []Widget{nicRowTable(&a.nic6.caption, &a.nic6.table, &a.nic6.model, a.chooseIPv6NIC, "IPv6 地址")}
 }
 func (a *app) usingCloud() bool { return a.tabIndex == cloudTab }
 func (a *app) usingIPv6() bool  { return a.tabIndex == ipv6Tab }
