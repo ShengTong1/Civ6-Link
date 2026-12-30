@@ -4,12 +4,13 @@
 
 ## 2.0.3 独立覆盖网
 
-独立自测的网络引擎和协议文件位于 native/overlay，共用 injciv6 的 IPC v3 头文件。suite.cpp 采用上游网络测试和本地扩展。程序仅使用自身创建的回环端口，没有对外监听。运行包中的 overlay.txt 记录各组原始输出，selftest.txt 记录桌面调用结果。
+`native/overlay/suite.cpp` 复用 `native/injciv6/src/overlay_engine.cpp` 与 `native/injciv6/inc` 的生产头文件。编译时先包含 `native/overlay` 以使用静默日志，网络由套件模拟。程序仅使用自身创建的回环端口，没有对外监听。运行包中的 overlay.txt 记录各组原始输出，selftest.txt 记录桌面调用结果。
 
 | 场景 | 结果 |
 | --- | --- |
 | 协议、房主中继、直连回退与恢复、重入和 NAT 变更、广播分发、满房与版本、双栈 | 7 组，448 项检查通过，含额外的交付数量检查 |
-| 8 端回环 | 1 组，566 项检查通过，1151 个 UDP 数据报 |
+| 纯 IPv6 直连和房间通道重选 | 1 组，14 项检查通过 |
+| 8 端回环 | 1 组，566 项检查通过，1823 个 UDP 数据报 |
 | 回退参数对照与稳定线路 | 1 组，442 项检查通过 |
 
 8 端测试使用虚拟时钟和模拟地址。每个端点绑定独立的 127.0.0.1 临时 UDP 端口。覆盖网报文在本机收发、比对来源和逐字节核验后才交给模拟网络。8 个端点在 56 个方向各发送一份 1280 字节载荷，检查仅指定接收者收到一次，再检查最后一人退出、重入和虚拟地址保留。广播和双栈用例在模拟网络内运行。
@@ -82,7 +83,7 @@ $env:GOOS='windows'
 ## IPv6 直连
 
 - `ui/ipv6_test.go`：IPv6 网卡选择排序与自动选择（跳过纯链路本地网卡）、IPv6 地址/`[addr]:port`/邀请码解析、客机拒绝 IPv4 目标、缺失网卡错误、`mode=ipv6` 直连配置构造（房主/客机、固定网卡策略）与端点格式化。
-- `ui/nic_isolation_windows_test.go`：三页切换时共用网卡固定策略，云中继保持自动。
+- `ui/nic_isolation_windows_test.go` 验证局域网和 IPv6 直连页共用网卡偏好，云中继保持系统默认出口。
 - `native/injciv6/tests/nic_policy.cpp`：纯 IPv6 网卡解析为有效固定网卡、IPv6 套接字配置与读回、纯 IPv6 网卡上的 IPv4 配置明确报错。
 - `native/overlay/suite.cpp`：`test_ipv6_only_direct_session` 验证纯 IPv6 房主与客机在无 IPv4 游戏套接字时由 IPv6 配套套接字承载会话并双向收发游戏数据。
 

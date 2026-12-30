@@ -44,6 +44,20 @@ func TestIPv6AdapterChoicesSortAndAuto(t *testing.T) {
 	}
 }
 
+func TestIPv6StableBeforeTemporary(t *testing.T) {
+	privacy := v6addr("2408::1")
+	privacy.Temporary = true
+	stable := v6addr("2408::2")
+	stable.SuffixOrig = 3 // IpSuffixOriginDhcp
+	_, auto := ipv6AdapterChoices([]netx.SessionAdapter{
+		v6Adapter("A", "A", 1, 12, privacy),
+		v6Adapter("B", "B", 20, 13, v6addr("fe80::1"), v6addr("fd00::1"), privacy, stable),
+	})
+	if auto.ID != "B" || auto.ip != stable.Addr {
+		t.Fatal(auto)
+	}
+}
+
 func TestIPv6AdapterChoicesEmpty(t *testing.T) {
 	options, auto := ipv6AdapterChoices([]netx.SessionAdapter{
 		v6Adapter("V4ONLY", "仅IPv4", 1, 60, v4addr("192.168.1.9")),
@@ -135,7 +149,7 @@ func TestBuildIPv6DirectConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.NICPolicy != "pinned" || cfg.NICAdapterID != "{G}" || cfg.NICIPv4 != "192.168.1.10" || cfg.NICIPv6 != "2408:822e::1" {
+	if cfg.NICPolicy != "pinned" || cfg.NICAdapterID != "{G}" || cfg.NICIPv4 != "" || cfg.NICIPv6 != "2408:822e::1" {
 		t.Fatalf("pinned NIC not applied: %+v", cfg)
 	}
 	// The config must validate (mode ipv6 is accepted by the hook parser).

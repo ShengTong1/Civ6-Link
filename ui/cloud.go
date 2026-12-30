@@ -99,6 +99,7 @@ func buildCloudInjectConfig(host bool, params relay.SessionParams) (inject.Confi
 var bridgeGeneration atomic.Uint64
 
 func (s *playSession) prepareBridge(parent context.Context, game inject.Game) (inject.Config, error) {
+	s.closeBridge()
 	params, err := relay.NewSessionParams(bridgeGeneration.Add(1), uint32(os.Getpid()))
 	if err != nil {
 		return inject.Config{}, err
@@ -117,7 +118,10 @@ func (s *playSession) prepareBridge(parent context.Context, game inject.Game) (i
 	bridge.SetClient(s.client, snap.PeerID, snap.HostPeerID)
 	ctx, cancel := context.WithCancel(parent)
 	s.cancelBridge = cancel
-	go func() { _ = bridge.Start(ctx) }()
+	done := make(chan struct{})
+	s.bridgeDone = done
+	s.bridgeErr = nil
+	go func() { defer close(done); s.bridgeErr = bridge.Start(ctx) }()
 	return cfg, nil
 }
 
@@ -129,5 +133,10 @@ func (s *playSession) closeBridge() {
 	if s.transport != nil {
 		_ = s.transport.Close()
 		s.transport = nil
+	}
+	if s.bridgeDone != nil {
+		<-s.bridgeDone
+		s.bridgeDone = nil
+		s.bridgeErr = nil
 	}
 }

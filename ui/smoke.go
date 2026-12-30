@@ -56,21 +56,24 @@ func (a *app) smoke() error {
 	}
 	a.ipv6.code.SetText("2001:db8::1")
 	req, err := a.readRequest()
-	if err != nil || req.cloud || req.direct.Mode != "ipv6" || req.direct.Role != "client" || req.direct.HostAddress != "2001:db8::1" {
+	if !validSmokeIPv6(a.nic6.address, err) || req.cloud || req.direct.Mode != "ipv6" || req.direct.Role != "client" || req.direct.HostAddress != "2001:db8::1" {
 		return errors.New("IPv6 客机请求未使用 ipv6 直连配置")
 	}
 	a.ipv6.role.SetCurrentIndex(0)
 	req, err = a.readRequest()
-	if err != nil || req.direct.Mode != "ipv6" || req.direct.Role != "host" {
+	if !validSmokeIPv6(a.nic6.address, err) || req.direct.Mode != "ipv6" || req.direct.Role != "host" {
 		return errors.New("IPv6 房主请求未使用 ipv6 直连配置")
 	}
 
-	// Cloud tab is unchanged.
+	// Cloud routing stays independent of both direct tabs.
 	if err := a.tabs.SetCurrentIndex(cloudTab); err != nil {
 		return err
 	}
 	if a.issue != nil || a.cloud.code.Text() != "" || a.stop.Enabled() || a.nic.table.Visible() || a.nic6.table.Visible() {
 		return errors.New("切换云中继后残留直连状态")
+	}
+	if !strings.Contains(a.feedback.Text(), "系统上网出口") {
+		return errors.New("云中继缺少出口提示")
 	}
 	a.cloud.admin.SetText("")
 	a.startPlay()
@@ -99,6 +102,13 @@ func (a *app) smoke() error {
 		return errors.New("切回局域网时未清除临时数据或恢复网卡偏好")
 	}
 	return nil
+}
+
+func validSmokeIPv6(address string, err error) bool {
+	if address != "" {
+		return err == nil
+	}
+	return err != nil && strings.Contains(err.Error(), "自动模式未找到可用 IPv6")
 }
 
 // smokeNICTable checks the scrollbar policy and accent selection that

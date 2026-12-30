@@ -287,6 +287,9 @@ func (a *app) resetChoice() {
 	a.ipv6.code.SetText("")
 	a.cloud.code.SetText("")
 	a.cloud.admin.SetText(a.cloudSettings.Admin)
+	if a.usingCloud() {
+		a.feedback.SetText("云中继默认使用系统上网出口，不使用直连页的网卡选择。")
+	}
 	a.resetFirewall()
 	a.render()
 }
@@ -314,13 +317,13 @@ func (a *app) render() {
 		p.copy.SetEnabled(host && p.code.Text() != "")
 	} else if ipv6 {
 		a.nic6.copy.SetVisible(host)
-		a.nic6.copy.SetEnabled(host && a.nic6.address != "")
+		a.nic6.copy.SetEnabled(host && a.shareAddress(true) != "")
 		p.codeRow.SetVisible(!host)
 		p.codeLabel.SetText("房主 IPv6")
 		p.code.SetCueBanner("IPv6 地址或 [IPv6]:端口，也可粘贴邀请码")
 	} else {
 		a.nic.copy.SetVisible(host)
-		a.nic.copy.SetEnabled(host && a.nic.address != "")
+		a.nic.copy.SetEnabled(host && a.shareAddress(false) != "")
 		p.codeRow.SetVisible(!host)
 		p.codeLabel.SetText("房主地址")
 		p.code.SetCueBanner("IP 或 IP:端口，默认 62056")
@@ -365,8 +368,29 @@ func (a *app) pasteInvite() {
 	a.controls().code.SetText(strings.TrimSpace(value))
 	a.feedback.SetText("")
 }
+
+// Once armed, a fixed session owns the exact address written to the game.
+func (a *app) shareAddress(v6 bool) string {
+	cfg := a.pending.direct
+	if a.session != nil {
+		cfg = a.session.request.direct
+	}
+	if (a.armed || a.busy || a.session != nil) && cfg.NICPolicy == netx.NICModePinned {
+		if v6 {
+			return cfg.NICIPv6
+		}
+		return cfg.NICIPv4
+	}
+	if v6 {
+		return a.nic6.address
+	}
+	return a.nic.address
+}
 func (a *app) copyInvite() {
-	value := a.nic.address
+	if !a.usingCloud() && a.idle() {
+		a.refreshNICOptions()
+	}
+	value := a.shareAddress(false)
 	message := "已复制地址。"
 	if a.usingCloud() {
 		value = a.cloud.code.Text()
@@ -385,7 +409,10 @@ func (a *app) copyInvite() {
 // copyIPv6Address copies the host's IPv6 address (with the game port) so a guest
 // can paste it directly. It is the IPv6 tab's "复制地址" action.
 func (a *app) copyIPv6Address() {
-	value := a.nic6.address
+	if a.idle() {
+		a.refreshIPv6NICOptions()
+	}
+	value := a.shareAddress(true)
 	if value == "" {
 		return
 	}

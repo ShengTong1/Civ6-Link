@@ -17,6 +17,7 @@ import (
 
 const maxInviteInput = 2048
 const waitingForGame = "等待《文明 VI》启动，随后自动加载联机组件"
+const waitingForSocket = "组件已激活，等待游戏打开联机端口"
 
 type startRequest struct {
 	host, cloud        bool
@@ -35,6 +36,8 @@ type playSession struct {
 	process      windows.Handle
 	transport    *relay.LocalTransport
 	cancelBridge context.CancelFunc
+	bridgeDone   chan struct{}
+	bridgeErr    error
 	retry        bool
 }
 
@@ -66,9 +69,24 @@ func (a *app) readRequest() (startRequest, error) {
 	}
 	req.nic = sel
 	if a.usingIPv6() {
-		return a.readIPv6Request(req, sel)
+		sel.IPv4 = ""
+		req, err = a.readIPv6Request(req, sel)
+		if err != nil || !sel.IsAuto() {
+			return req, err
+		}
+		adapters, err := netx.ListSessionAdapters()
+		if err != nil {
+			return req, err
+		}
+		_, auto := ipv6AdapterChoices(adapters)
+		a.nic6.address = ipv6HostAddress(auto.ip)
+		if a.nic6.address == "" {
+			return req, errors.New("自动模式未找到可用 IPv6 地址，请检查网络或改用局域网。")
+		}
+		return req, nil
 	}
 	if !req.cloud {
+		sel.IPv6 = ""
 		resolved, err := resolveNICSelection(sel)
 		if err != nil {
 			return req, &playIssue{"所选网卡不可用，请在局域网页重新选择。", err}
@@ -85,6 +103,9 @@ func (a *app) readRequest() (startRequest, error) {
 				return req, errors.New("请粘贴房主发来的地址或地址邀请码。")
 			}
 			req.direct.Role, req.direct.HostAddress, req.direct.HostPort = "client", host.Host, uint16(host.Port)
+		}
+		if resolved != nil {
+			sel.IPv4 = resolved.IPv4.String()
 		}
 		applyNICToInjectConfig(&req.direct, sel)
 		return req, req.direct.Validate()
@@ -213,6 +234,17 @@ func (a *app) tick() {
 		a.armed = true
 		a.issue = nil
 	}
+	if s != nil && s.client != nil && a.issue == nil {
+		select {
+		case <-s.client.Done():
+			a.armed = false
+			a.message = "云房间已终止"
+			a.issue = errors.New("云房间已终止，请停止联机后重新建房或加入。")
+			a.render()
+			return
+		default:
+		}
+	}
 	if a.armed {
 		g, err := inject.FindGame()
 		if err != nil {
@@ -244,9 +276,18 @@ func (a *app) tick() {
 		a.attach(s, g)
 		return
 	}
-	if s != nil && s.process != 0 && a.issue == nil && s.client != nil {
-		message := "已就绪，可以进入游戏"
-		if !s.client.Snapshot().Connected {
+	if s != nil && s.process != 0 && a.issue == nil {
+		message := waitingForSocket
+		ready, err := s.gameStatus()
+		if err != nil {
+			a.message, a.issue = "联机通道异常", err
+			a.render()
+			return
+		}
+		if ready {
+			message = "已就绪，可以进入游戏"
+		}
+		if s.client != nil && !s.client.Snapshot().Connected {
 			message = "正在重新连接云中继…"
 		}
 		if message != a.message {
@@ -254,6 +295,41 @@ func (a *app) tick() {
 			a.render()
 		}
 	}
+}
+
+func (s *playSession) bridgeStatus() error {
+	if s.client == nil {
+		return nil
+	}
+	select {
+	case <-s.client.Done():
+		return errors.New("云房间已终止")
+	default:
+	}
+	select {
+	case <-s.bridgeDone:
+		return &playIssue{"本地管道已断开，请重启游戏。", s.bridgeErr}
+	default:
+	}
+	stats := s.transport.Stats()
+	wan := s.client.Snapshot()
+	if !stats.Connected || stats.LocalPeer == 0 || stats.LocalPeer != wan.PeerID || stats.HostPeer != wan.HostPeerID {
+		return errors.New("本地管道未确认就绪，请重启游戏。")
+	}
+	return nil
+}
+
+func (s *playSession) gameStatus() (bool, error) {
+	if err := s.bridgeStatus(); err != nil {
+		return false, err
+	}
+	var reader ipc.StateReader
+	defer reader.Close()
+	snap, err := reader.Read(s.game.PID)
+	if err != nil {
+		return false, err
+	}
+	return inject.HookStatus(snap, s.game.PID)
 }
 
 func (a *app) attach(s *playSession, game inject.Game) {
@@ -281,7 +357,7 @@ func (a *app) attach(s *playSession, game inject.Game) {
 				}
 			} else {
 				a.session = s
-				a.message = "已就绪，可以进入游戏"
+				a.message = waitingForSocket
 				a.feedback.SetText("在游戏中打开「多人模式 → 局域网」。")
 			}
 			a.render()
@@ -335,6 +411,15 @@ func (s *playSession) attachGame(parent context.Context, game inject.Game) error
 		return errors.New("游戏已关闭，请重新启动后重试。")
 	}
 	out, err := inject.Inject(ctx, tool, game.PID)
+	if err == nil {
+		err = s.bridgeStatus()
+	} else if s.client != nil {
+		select {
+		case <-s.bridgeDone:
+			err = s.bridgeStatus()
+		default:
+		}
+	}
 	if err != nil {
 		// An interrupted helper can leave the module loaded. Keep ownership
 		// until it is confirmed unloaded, so Stop can finish the cleanup.
@@ -346,7 +431,7 @@ func (s *playSession) attachGame(parent context.Context, game inject.Game) error
 		} else {
 			s.game, s.process = game, process
 		}
-		return &playIssue{"无法连接游戏，请重启游戏后重试。", fmt.Errorf("%w (%s)", err, out)}
+		return &playIssue{err.Error(), fmt.Errorf("%w (%s)", err, out)}
 	}
 	s.game, s.process = game, process
 	return nil
@@ -371,7 +456,7 @@ func (s *playSession) stop(parent context.Context) error {
 				return err
 			}
 			tool := inject.Tools(exe)
-			ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+			ctx, cancel := context.WithTimeout(parent, 52*time.Second)
 			defer cancel()
 			if _, err := inject.Remove(ctx, tool, s.game.PID); err != nil && gameRunning(s.process) {
 				loaded, statusErr := inject.Status(ctx, tool, s.game.PID)

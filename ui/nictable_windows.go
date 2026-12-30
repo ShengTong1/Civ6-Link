@@ -85,7 +85,6 @@ func polishNICTable(tv *walk.TableView) {
 	if n == 0 {
 		return
 	}
-	d.n = n
 
 	if fill, err := walk.NewSolidColorBrush(accentBG); err == nil {
 		d.fill = fill
@@ -94,22 +93,32 @@ func polishNICTable(tv *walk.TableView) {
 		d.edge = edge
 	}
 
-	tableAccentMu.Lock()
-	for i := range d.lv {
-		tableAccentByLV[d.lv[i]] = d
+	for i, h := range d.lv[:n] {
+		proc := win.SetWindowLongPtr(h, win.GWLP_WNDPROC, tableAccentWndProc)
+		if proc == 0 {
+			for j := 0; j < i; j++ {
+				if win.SetWindowLongPtr(d.lv[j], win.GWLP_WNDPROC, d.oldProc[j]) != 0 {
+					dropTableAccent(d, j)
+				}
+			}
+			if i == 0 {
+				dropTableAccent(d, -1)
+			}
+			return
+		}
+		tableAccentMu.Lock()
+		d.oldProc[i] = proc
+		d.n++
+		tableAccentByLV[h] = d
+		tableAccentMu.Unlock()
 	}
-	tableAccentMu.Unlock()
-
-	for i := range d.lv {
+	for i := range d.lv[:n] {
 		style := win.GetWindowLong(d.lv[i], win.GWL_STYLE)
 		for _, bit := range tableNoScrollStyles {
 			style &^= bit
 		}
 		win.SetWindowLong(d.lv[i], win.GWL_STYLE, style)
 		win.SetWindowPos(d.lv[i], 0, 0, 0, 0, 0, win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_NOACTIVATE|win.SWP_FRAMECHANGED)
-		if proc := win.SetWindowLongPtr(d.lv[i], win.GWLP_WNDPROC, tableAccentWndProc); proc != 0 {
-			d.oldProc[i] = proc
-		}
 		// Repaint the column header once after the style change; the header
 		// is otherwise only painted on the first resize (a walk/ListView
 		// quirk) and can show up blank on the initial layout.
@@ -136,11 +145,18 @@ func tableAccentOfLV(h win.HWND) *tableAccent {
 	return tableAccentByLV[h]
 }
 
-// dropTableAccent removes the bookkeeping for a table that was destroyed.
-func dropTableAccent(d *tableAccent) {
+// Each child can be destroyed first. Release brushes only after the last one.
+func dropTableAccent(d *tableAccent, index int) {
 	tableAccentMu.Lock()
-	for i := range d.lv {
-		delete(tableAccentByLV, d.lv[i])
+	if index >= 0 && tableAccentByLV[d.lv[index]] == d {
+		delete(tableAccentByLV, d.lv[index])
+		d.lv[index] = 0
+		d.oldProc[index] = 0
+		d.n--
+	}
+	if d.n != 0 {
+		tableAccentMu.Unlock()
+		return
 	}
 	fill, edge := d.fill, d.edge
 	d.fill, d.edge = nil, nil
@@ -174,7 +190,7 @@ func tableAccentWndProcImpl(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 		return win.DefWindowProc(hwnd, msg, wp, lp)
 	}
 	index := 0
-	if d.n > 1 && hwnd == d.lv[1] {
+	if hwnd == d.lv[1] {
 		index = 1
 	}
 	orig := d.oldProc[index]
@@ -183,9 +199,7 @@ func tableAccentWndProcImpl(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 		if orig != 0 {
 			win.SetWindowLongPtr(hwnd, win.GWLP_WNDPROC, orig)
 		}
-		if index == d.n-1 {
-			dropTableAccent(d)
-		}
+		dropTableAccent(d, index)
 		return win.CallWindowProc(orig, hwnd, msg, wp, lp)
 	case win.WM_WINDOWPOSCHANGED, win.WM_SIZE, win.WM_SETFONT:
 		// The list view re-adds WS_VSCROLL/WS_HSCROLL whenever its content

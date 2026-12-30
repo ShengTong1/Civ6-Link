@@ -40,6 +40,7 @@ func (a *app) showSettings(open bool) {
 	}
 	if open && a.idle() && !p.checking {
 		a.refreshNICOptions()
+		a.refreshIPv6NICOptions()
 	}
 	a.tabs.SetVisible(!open)
 	p.drawer.SetVisible(open)

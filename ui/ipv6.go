@@ -27,6 +27,15 @@ func (n ipv6Adapter) hasMetric() bool {
 	return n.IfIndex6 != 0 && n.Metric6 != 0 && n.Metric6 != ^uint32(0)
 }
 
+func (n ipv6Adapter) temporary() bool {
+	for _, addr := range n.Addrs {
+		if addr.Addr == n.ip {
+			return addr.Temporary
+		}
+	}
+	return false
+}
+
 func (n ipv6Adapter) cells() [3]string {
 	metric := "未知"
 	if n.hasMetric() {
@@ -77,6 +86,12 @@ func ipv6AdapterChoices(adapters []netx.SessionAdapter) (options []ipv6Adapter, 
 	}
 	sort.SliceStable(options, func(i, j int) bool {
 		left, right := options[i], options[j]
+		if left.ip.IsPrivate() != right.ip.IsPrivate() {
+			return !left.ip.IsPrivate()
+		}
+		if left.temporary() != right.temporary() {
+			return !left.temporary()
+		}
 		if left.hasMetric() != right.hasMetric() {
 			return left.hasMetric()
 		}
@@ -191,9 +206,6 @@ func buildIPv6DirectConfig(host bool, hostAddress string, port int, resolved *ne
 	if resolved != nil {
 		cfg.NICPolicy = netx.NICModePinned
 		cfg.NICAdapterID = resolved.AdapterID
-		if resolved.HasIPv4() {
-			cfg.NICIPv4 = resolved.IPv4.String()
-		}
 		if resolved.HasIPv6() {
 			cfg.NICIPv6 = resolved.IPv6.WithZone("").String()
 		}
@@ -228,6 +240,7 @@ func (a *app) refreshIPv6NICOptions() {
 	p.filling = true
 	defer func() { p.filling = false }()
 	current, loadErr := loadNICSelection(nicConfigPath())
+	current.IPv4 = ""
 	adapters, listErr := netx.ListSessionAdapters()
 	options, automatic := ipv6AdapterChoices(adapters)
 	p.loadErr, p.address = loadErr, ""
@@ -243,7 +256,7 @@ func (a *app) refreshIPv6NICOptions() {
 			index, choice = len(rows), current
 			p.address = ""
 			resolved, err := resolveNICSelection(current)
-			if err == nil && resolved.HasIPv6() {
+			if err == nil && resolved.HasIPv6() && resolved.IPv6.IsGlobalUnicast() {
 				adapter.ip = resolved.IPv6
 				p.address = adapter.ip.WithZone("").String()
 			} else {

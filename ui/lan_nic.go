@@ -104,6 +104,7 @@ func (a *app) refreshNICOptions() {
 	p.filling = true
 	defer func() { p.filling = false }()
 	current, loadErr := loadNICSelection(nicConfigPath())
+	current.IPv6 = ""
 	adapters, listErr := netx.ListSessionAdapters()
 	options, automatic := lanAdapterChoices(adapters)
 	p.loadErr, p.address = loadErr, ""
@@ -180,14 +181,21 @@ func (a *app) chooseNIC() {
 }
 
 func (a *app) storeNIC(sel nicSelection) {
-	if err := saveNICSelection(nicConfigPath(), sel); err != nil {
-		a.refreshNICOptions()
-		a.nic.note.SetText("无法保存网卡设置，请检查文件权限。")
-		a.nic.note.SetVisible(true)
+	err := saveNICSelection(nicConfigPath(), sel)
+	// Always reload the committed selection, including after a failed write.
+	a.refreshNICOptions()
+	a.refreshIPv6NICOptions()
+	if err != nil {
+		note := a.nic.note
+		if a.usingIPv6() {
+			note = a.nic6.note
+		}
+		note.SetText("无法保存网卡设置，请检查文件权限。")
+		note.SetVisible(true)
+		a.settings.nicWarning.SetVisible(true)
 		a.settings.nicWarning.SetText("无法保存网卡设置，请检查文件权限。")
 		return
 	}
-	a.refreshNICOptions()
 	a.clearFirewallResult()
 	if !a.usingCloud() {
 		a.feedback.SetText("")
