@@ -457,7 +457,7 @@ func runTool(ctx context.Context, tool Tool, args ...string) (string, error) {
 	if err := tool.VerifyChecksums(); err != nil {
 		return "", err
 	}
-	sub, cancel := context.WithTimeout(ctx, 25*time.Second)
+	sub, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(sub, tool.Injector, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -500,6 +500,18 @@ func preflightNIC(path string) error {
 	if err := cfg.validateNIC(); err != nil {
 		return err
 	}
+	if cfg.Transport != "cloud" && cfg.NICPolicy != "pinned" && cfg.Mode == "ipv6" {
+		adapters, err := netx.ListSessionAdapters()
+		if err != nil {
+			return err
+		}
+		for _, a := range adapters {
+			if ip, ok := a.PrimaryAddr(6); a.Up && ok && ip.IsGlobalUnicast() {
+				return nil
+			}
+		}
+		return errors.New("自动模式未找到可用 IPv6 地址，请检查网络或改用局域网")
+	}
 	if cfg.NICPolicy != "pinned" || cfg.Transport == "cloud" {
 		return nil
 	}
@@ -508,6 +520,16 @@ func preflightNIC(path string) error {
 	})
 	if err != nil {
 		return err
+	}
+	return checkFamily(cfg.Mode, nic)
+}
+
+func checkFamily(mode string, nic *netx.ResolvedNIC) error {
+	if mode == "ipv6" {
+		if !nic.HasIPv6() || !nic.IPv6.IsGlobalUnicast() {
+			return errors.New("所选网卡没有可用 IPv6 地址")
+		}
+		return nil
 	}
 	if !nic.HasIPv4() {
 		return errors.New("Native 直连要求所选网卡具有可用 IPv4 地址")
@@ -528,20 +550,48 @@ func Inject(ctx context.Context, tool Tool, pid uint32) (string, error) {
 	if err != nil {
 		return out, err
 	}
-	if strings.HasPrefix(out, "ALREADY LOADED") || strings.Contains(out, " already=1") {
-		var reader ipc.StateReader
-		defer reader.Close()
-		snapshot, readErr := reader.Read(pid)
-		if readErr != nil || !currentDLLVersion(snapshot) {
-			message := "???????? DLL ????????????????????"
-			return message, errors.New(message)
-		}
-		return out, nil
-	}
-	if !strings.HasPrefix(out, "INJECT OK") {
+	if !strings.HasPrefix(out, "INJECT OK") && !strings.HasPrefix(out, "ALREADY LOADED") && !strings.Contains(out, " already=1") {
 		return out, errors.New("注入未确认: " + out)
 	}
-	return out, nil
+	var reader ipc.StateReader
+	defer reader.Close()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		s, err := reader.Read(pid)
+		if err == nil && s.DllState != ipc.DllInit {
+			_, err = HookStatus(s, pid)
+			return out, err
+		}
+		select {
+		case <-ctx.Done():
+			return out, ctx.Err()
+		case <-timer.C:
+			return out, errors.New("等待游戏组件激活超时，请检查配置和本地管道")
+		case <-tick.C:
+		}
+	}
+}
+
+// HookStatus distinguishes an activated DLL waiting for game sockets from a failed channel.
+func HookStatus(s *ipc.Snapshot, pid uint32) (bool, error) {
+	if !currentDLLVersion(s) || s.PID != pid || time.Since(s.LastUpdate) > 5*time.Second || time.Until(s.LastUpdate) > time.Second {
+		return false, errors.New("游戏组件版本、进程或更新时间不匹配，请重启游戏")
+	}
+	if !s.Has(ipc.FlagHooksActive) || s.Has(ipc.FlagConfigError|ipc.FlagResolveFailed) || s.NICStatus == ipc.NICStatusFailed || s.DllState < ipc.DllReady || s.DllState > ipc.DllClientActive {
+		if s.LastError != "" {
+			return false, errors.New(s.LastError)
+		}
+		return false, errors.New("联机组件尚未激活或配置失败")
+	}
+	active := s.Has(ipc.FlagGameSocketActive | ipc.FlagLobbyActive | ipc.FlagSearching)
+	const modeIPv6 = 1 // ICV6_MODE_IPV6
+	if active && s.Mode == modeIPv6 && !s.Has(ipc.FlagIPv6Ready) {
+		return false, errors.New("IPv6 伴随套接字尚未就绪，请检查网卡和端口占用")
+	}
+	return active, nil
 }
 
 // Keep in sync with ICV6_DLL_VERSION in fkhook.cpp.
@@ -553,7 +603,7 @@ func currentDLLVersion(snapshot *ipc.Snapshot) bool {
 func Remove(ctx context.Context, tool Tool, pid uint32) (string, error) {
 	out, err := runTool(ctx, tool, "remove", pidArg(pid), tool.DLL)
 	if err != nil {
-		return out, err
+		return out, fmt.Errorf("组件未确认卸载，请重试或重启游戏: %w", err)
 	}
 	if !strings.HasPrefix(out, "REMOVE OK") {
 		return out, errors.New("移除未确认: " + out)

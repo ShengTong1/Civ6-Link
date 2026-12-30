@@ -34,4 +34,7 @@ func main() {
 		}
 		os.Exit(1)
 	}
+	if *smoke {
+		fmt.Println("CivLink desktop smoke passed")
+	}
 }

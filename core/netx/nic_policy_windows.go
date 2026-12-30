@@ -43,7 +43,7 @@ func ListSessionAdapters() ([]SessionAdapter, error) {
 		}
 		for u := a.FirstUnicastAddress; u != nil; u = u.Next {
 			ap, ok := sockaddrToAddr(&u.Address)
-			if !ok {
+			if !ok || ap.IsUnspecified() || ap.IsMulticast() {
 				continue
 			}
 			addr := SessionAddr{

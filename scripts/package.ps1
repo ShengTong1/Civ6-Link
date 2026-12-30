@@ -26,7 +26,7 @@ try {
     & $Go test -short -mod=vendor ./... -count=1
     if($LASTEXITCODE -ne 0){throw 'tests failed'}
     $overlay=Join-Path $root 'build/CivLink-OverlayTest.exe'
-    & $Zig c++ -target x86_64-windows-gnu -std=c++17 -O2 -s -DNOMINMAX native/overlay/suite.cpp native/overlay/overlay_engine.cpp -lws2_32 -o $overlay
+    & $Zig c++ -target x86_64-windows-gnu -std=c++17 -O2 -s -DNOMINMAX -Inative/overlay -Inative/injciv6/inc native/overlay/suite.cpp native/injciv6/src/overlay_engine.cpp -lws2_32 -o $overlay
     if($LASTEXITCODE -ne 0){throw 'overlay build failed'}
     Copy-Item -LiteralPath $overlay -Destination $dest -Force
     $digest=(Get-FileHash -LiteralPath $overlay -Algorithm SHA256).Hash
@@ -48,10 +48,16 @@ try {
     foreach($name in 'hookdll64.dll','CivLinkInject.exe'){
         if(-not $injectSums.ContainsKey($name)){throw "inject hash manifest missing $name"}
     }
-    $injectLd="civlink/core/inject.dllSHA=$($injectSums['hookdll64.dll']) civlink/core/inject.toolSHA=$($injectSums['CivLinkInject.exe'])"
+    $injectLd="-X civlink/core/inject.dllSHA=$($injectSums['hookdll64.dll']) -X civlink/core/inject.toolSHA=$($injectSums['CivLinkInject.exe'])"
     $exe=Join-Path $dest 'CivLink.exe'
-    & $Go build -mod=vendor -buildvcs=false -trimpath -ldflags "-s -w -H windowsgui -X civlink/core/sim.overlaySHA=$digest -X $injectLd" -o $exe .
+    & $Go build -mod=vendor -buildvcs=false -trimpath -ldflags "-s -w -H windowsgui -X civlink/core/sim.overlaySHA=$digest $injectLd" -o $exe .
     if($LASTEXITCODE -ne 0){throw 'build failed'}
+    $previousRelease=$env:CIVLINK_TEST_RELEASE
+    try {
+        $env:CIVLINK_TEST_RELEASE=$dest
+        & $Go test -mod=vendor -count=1 -ldflags $injectLd -run '^TestReleaseBinding$' ./core/inject
+        if($LASTEXITCODE -ne 0){throw 'inject hash binding test failed'}
+    } finally { $env:CIVLINK_TEST_RELEASE=$previousRelease }
     if((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne '2.0.3.0'){throw 'version mismatch'}
     $docs=@('TESTING.md','CLOUD_UI.md','CLOUD_TRANSPORT_NATIVE.md','CLOUDLAB.md','CVLR_V2.md','NIC_POLICY.md','SERVER_DEPLOY.md','OVERLAY-LICENSES.txt')
     $files=@('CivLink.exe','CivLink-OverlayTest.exe','hookdll64.dll','CivLinkInject.exe','inject-sha256.txt','overlay.txt','README.md','NOTICE.txt','smoke.txt','selftest.txt','civlink-firewall.ps1')+$docs

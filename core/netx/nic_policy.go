@@ -73,34 +73,32 @@ func (a *SessionAdapter) HasUsable() bool {
 	return false
 }
 
-// PrimaryAddr returns the first DAD-ready address of the requested family
-// (4 or 6), preferring stable (non-temporary) addresses. Returns ok=false when
-// none is available.
+// PrimaryAddr discards unusable addresses before comparing scope and stability.
 func (a *SessionAdapter) PrimaryAddr(family int) (netip.Addr, bool) {
-	var temp netip.Addr
-	var haveTemp bool
+	var best netip.Addr
+	score := -1
 	for _, s := range a.Addrs {
-		if !s.DADOK || s.Loopback {
+		ip := s.Addr
+		if !s.DADOK || s.Loopback || ip.Is4In6() || ip.IsLoopback() || !(ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast()) {
 			continue
 		}
-		if family == 4 && !s.Addr.Is4() {
+		if !(family == 4 && ip.Is4() || family == 6 && ip.Is6()) {
 			continue
 		}
-		if family == 6 && !s.Addr.Is6() {
-			continue
+		rank := 4
+		if ip.IsLinkLocalUnicast() {
+			rank = 0
+		} else if ip.Is6() && ip.IsPrivate() {
+			rank = 2
 		}
-		if s.Temporary {
-			if !haveTemp {
-				temp, haveTemp = s.Addr, true
-			}
-			continue
+		if !s.Temporary {
+			rank++
 		}
-		return s.Addr, true
+		if rank > score || rank == score && ip.Less(best) {
+			score, best = rank, ip
+		}
 	}
-	if haveTemp {
-		return temp, true
-	}
-	return netip.Addr{}, false
+	return best, best.IsValid()
 }
 
 // findAddr returns the SessionAddr matching ap (family+bytes) if present.
