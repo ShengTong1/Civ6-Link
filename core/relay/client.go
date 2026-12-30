@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"civlink/core/icv6frame"
 	"civlink/core/netx"
 	"context"
@@ -266,6 +267,23 @@ func (c *Client) establish(ctx context.Context, kind Kind, identity Session, cre
 	return state, nil
 }
 
+// Rotate only before a verified cookie. After that the server can commit a
+// request bound to this source endpoint, so retries must keep the socket.
+func (a *attempt) rotate(ctx context.Context) bool {
+	old := a.socket
+	if len(old.remaining) == 0 || !bytes.Equal(a.body[len(a.body)-TagSize:], make([]byte, TagSize)) {
+		return false
+	}
+	next, err := openSocketForTargets(ctx, old.remaining, old.remote.Port(), old.requirePublic, old.nic)
+	old.remaining = nil
+	if err != nil {
+		return false
+	}
+	old.Close()
+	a.socket = next
+	return true
+}
+
 func (a *attempt) exchange(ctx context.Context) (Session, error) {
 	buf := make([]byte, 65536)
 	for {
@@ -279,6 +297,9 @@ func (a *attempt) exchange(ctx context.Context) (Session, error) {
 		raw, _ := Encode(Packet{Kind: a.kind, Channel: ControlChannel, Seq: 1, Payload: a.body}, a.request)
 		_ = a.socket.SetDeadline(deadline)
 		if _, err := a.socket.write(raw); err != nil {
+			if a.rotate(ctx) {
+				continue
+			}
 			return Session{}, err
 		}
 		challenge := false
@@ -286,6 +307,10 @@ func (a *attempt) exchange(ctx context.Context) (Session, error) {
 			n, from, err := a.socket.read(buf)
 			if err != nil {
 				if e, ok := err.(net.Error); ok && e.Timeout() {
+					a.rotate(ctx)
+					break
+				}
+				if a.rotate(ctx) {
 					break
 				}
 				return Session{}, err

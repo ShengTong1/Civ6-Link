@@ -178,15 +178,7 @@ func OpenLocalTransport(cfg LocalTransportConfig) (*LocalTransport, error) {
 	// CancelIoEx, so no goroutine is ever pinned in an uncancellable
 	// synchronous wait. The client (DLL) side keeps using ordinary blocking
 	// handles; that is fine - pipe handles are independently configured.
-	flags := uint32(windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED | windows.PIPE_REJECT_REMOTE_CLIENTS)
-	mode := uint32(windows.PIPE_TYPE_BYTE | windows.PIPE_READMODE_BYTE | windows.PIPE_WAIT)
-	h, err := windows.CreateNamedPipe(name, flags, mode, 1, 64<<10, 64<<10, 0, sa)
-	if err != nil && errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-		// Some restricted environments reject PIPE_REJECT_REMOTE_CLIENTS. The
-		// pipe DACL still restricts access to the current user and SYSTEM, so
-		// retry without the remote-client flag rather than fail outright.
-		h, err = windows.CreateNamedPipe(name, flags&^windows.PIPE_REJECT_REMOTE_CLIENTS, mode, 1, 64<<10, 64<<10, 0, sa)
-	}
+	h, err := windows.CreateNamedPipe(name, localPipeFlags, localPipeMode, 1, 64<<10, 64<<10, 0, sa)
 	if err != nil {
 		return nil, fmt.Errorf("ICRL: create named pipe: %w", err)
 	}
@@ -244,6 +236,8 @@ func (t *LocalTransport) Recv(ctx context.Context) (ICRLFrame, error) {
 	case <-ctx.Done():
 		return ICRLFrame{}, ctx.Err()
 	case <-t.ctx.Done():
+		return ICRLFrame{}, ErrClosed
+	case <-t.done:
 		return ICRLFrame{}, ErrClosed
 	case f := <-t.recvQ:
 		return f, nil
@@ -489,8 +483,8 @@ func (t *LocalTransport) serve() {
 	// Start the writer and reader loops.
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); t.writeLoop() }()
-	go func() { defer wg.Done(); t.readLoop() }()
+	go func() { defer wg.Done(); defer t.cancel(); t.writeLoop() }()
+	go func() { defer wg.Done(); defer t.cancel(); t.readLoop() }()
 	wg.Wait()
 
 	t.mu.Lock()
@@ -653,3 +647,6 @@ func (t *LocalTransport) writeLoop() {
 		}
 	}
 }
+
+const localPipeFlags = windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED
+const localPipeMode = windows.PIPE_TYPE_BYTE | windows.PIPE_READMODE_BYTE | windows.PIPE_WAIT | windows.PIPE_REJECT_REMOTE_CLIENTS

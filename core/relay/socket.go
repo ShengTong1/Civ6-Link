@@ -11,11 +11,13 @@ import (
 
 type clientSocket struct {
 	*net.UDPConn
-	remote netip.AddrPort
-	read   func([]byte) (int, *net.UDPAddr, error)
-	write  func([]byte) (int, error)
-	pinned *netx.PinnedConn
-	nic    *netx.ResolvedNIC
+	remote        netip.AddrPort
+	read          func([]byte) (int, *net.UDPAddr, error)
+	write         func([]byte) (int, error)
+	pinned        *netx.PinnedConn
+	nic           *netx.ResolvedNIC
+	remaining     []netip.Addr
+	requirePublic bool
 }
 
 func openSocket(ctx context.Context, cfg ClientConfig) (*clientSocket, error) {
@@ -40,7 +42,10 @@ func openSocket(ctx context.Context, cfg ClientConfig) (*clientSocket, error) {
 
 func openSocketForTargets(ctx context.Context, targets []netip.Addr, port uint16, requirePublic bool, nic *netx.ResolvedNIC) (*clientSocket, error) {
 	var err error
-	for _, target := range targets {
+	for i, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		target = target.Unmap()
 		if requirePublic && !publicIP(target) {
 			continue
@@ -55,6 +60,7 @@ func openSocketForTargets(ctx context.Context, targets []netip.Addr, port uint16
 		}
 		if nic != nil {
 			if s, bindErr := openPinned(ctx, family, remote, nic); bindErr == nil {
+				s.remaining, s.requirePublic = targets[i+1:], requirePublic
 				return s, nil
 			} else {
 				err = errors.Join(err, fmt.Errorf("CVLR v2: pinned relay address %s: %w", remote, bindErr))
@@ -64,7 +70,7 @@ func openSocketForTargets(ctx context.Context, targets []netip.Addr, port uint16
 		conn, bindErr := net.ListenUDP(family, nil)
 		if bindErr == nil {
 			tuneClientSocket(conn)
-			return &clientSocket{UDPConn: conn, remote: remote, read: conn.ReadFromUDP, write: func(buf []byte) (int, error) {
+			return &clientSocket{UDPConn: conn, remote: remote, remaining: targets[i+1:], requirePublic: requirePublic, read: conn.ReadFromUDP, write: func(buf []byte) (int, error) {
 				return conn.WriteToUDPAddrPort(buf, remote)
 			}}, nil
 		}

@@ -242,8 +242,6 @@ type Bridge struct {
 	// localPeer/hostPeer are the relay-assigned peer IDs written into Ready.
 	localPeer uint32
 	hostPeer  uint32
-	// ready is sent to the DLL once the relay session is established.
-	readySent bool
 }
 
 // NewBridge creates a bridge. The transport must already be open; the client may
@@ -274,23 +272,32 @@ func (b *Bridge) Start(ctx context.Context) error {
 	if err := b.transport.Send(ready); err != nil {
 		return err
 	}
-	b.readySent = true
-
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var wg sync.WaitGroup
-	wg.Add(3)
-	go func() { defer wg.Done(); b.pumpToRelay(ctx) }()
-	go func() { defer wg.Done(); b.pumpToDLL(ctx) }()
-	go func() { defer wg.Done(); b.pumpPeerGone(ctx) }()
+	first := make(chan error, 1)
+	for _, pump := range []func(context.Context) error{b.pumpToRelay, b.pumpToDLL, b.pumpPeerGone} {
+		wg.Add(1)
+		go func(run func(context.Context) error) {
+			defer wg.Done()
+			err := run(ctx)
+			select {
+			case first <- err:
+				cancel()
+			default:
+			}
+		}(pump)
+	}
 	wg.Wait()
-	return nil
+	return <-first
 }
 
 // pumpToRelay reads Data frames from the DLL and forwards them to the relay.
-func (b *Bridge) pumpToRelay(ctx context.Context) {
+func (b *Bridge) pumpToRelay(ctx context.Context) error {
 	for {
 		f, err := b.transport.Recv(ctx)
 		if err != nil {
-			return
+			return err
 		}
 		switch f.Kind {
 		case ICRLData:
@@ -298,41 +305,42 @@ func (b *Bridge) pumpToRelay(ctx context.Context) {
 			b.client.forwardICV6(f)
 		case ICRLDisconnected:
 			// The DLL reports it is disconnecting; stop forwarding.
-			return
+			return ErrClosed
 		}
 	}
 }
 
 // pumpToDLL reads datagrams from the relay and writes Data frames to the DLL.
-func (b *Bridge) pumpToDLL(ctx context.Context) {
+func (b *Bridge) pumpToDLL(ctx context.Context) error {
 	for {
 		d, err := b.client.RecvICV6(ctx)
 		if err != nil {
-			return
+			return err
 		}
 		f := ICRLFrame{Kind: ICRLData, Channel: d.Channel, Generation: b.transport.Params().Generation, Peer: d.SrcPeer}
 		f.Payload = d.Payload
 		if err := b.transport.Send(f); err != nil {
-			// Queue full: drop and keep going; the DLL will see gaps.
-			continue
+			return err
 		}
 	}
 }
 
 // pumpPeerGone forwards relay PeerGone events to the DLL as ICRLPeerGone frames.
-func (b *Bridge) pumpPeerGone(ctx context.Context) {
+func (b *Bridge) pumpPeerGone(ctx context.Context) error {
 	gone := b.client.PeerGone()
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		case <-b.client.Done():
-			return
+			return ErrClosed
 		case peer := <-gone:
 			f := ICRLFrame{Kind: ICRLPeerGone, Generation: b.transport.Params().Generation}
 			f.Payload = make([]byte, 4)
 			binary.BigEndian.PutUint32(f.Payload, peer)
-			_ = b.transport.Send(f)
+			if err := b.transport.Send(f); err != nil {
+				return err
+			}
 		}
 	}
 }

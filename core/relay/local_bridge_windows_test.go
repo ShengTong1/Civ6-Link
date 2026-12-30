@@ -39,10 +39,10 @@ func TestBridgeEndToEnd(t *testing.T) {
 	hostBridge.SetClient(hostClient, hostState.PeerID, hostState.HostPeerID)
 	hostCtx, hostCancel := context.WithCancel(ctx)
 	defer hostCancel()
-	go func() { _ = hostBridge.Start(hostCtx) }()
+	done := make(chan error, 1)
+	go func() { done <- hostBridge.Start(hostCtx) }()
 
 	hostDLL := dialPipe(t, hostParams.Pipe)
-	defer hostDLL.close()
 	hostDLL.send(t, ICRLFrame{Kind: ICRLHello, Generation: hostParams.Generation, Payload: hostParams.Nonce[:]})
 	if got := hostDLL.recv(t); got.Kind != ICRLReady {
 		t.Fatalf("host expected Ready, got kind %d", got.Kind)
@@ -95,6 +95,15 @@ func TestBridgeEndToEnd(t *testing.T) {
 	got = hostDLL.recv(t)
 	if got.Channel != 2 || string(got.Payload) != string(disc) {
 		t.Fatalf("discovery channel not preserved: %+v", got)
+	}
+	hostDLL.close()
+	select {
+	case err := <-done:
+		if err == nil || !hostClient.Snapshot().Connected {
+			t.Fatal("pipe failure must stop all pumps independently of WAN")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("bridge still running")
 	}
 }
 
