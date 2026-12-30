@@ -16,8 +16,7 @@ extern "C" __declspec(dllexport) int InjCiv6Reload(void) {
 
 /* Thread procedure compatible: CreateRemoteThread(proc = module + RVA(InjCiv6Unload)). */
 extern "C" __declspec(dllexport) DWORD WINAPI InjCiv6Unload(LPVOID) {
-    icv6_request_stop_and_wait(15000);
-    return 1;
+    return icv6_request_stop_and_wait(22000) ? 1 : 0;
 }
 
 BOOL APIENTRY DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {

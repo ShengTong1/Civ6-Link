@@ -206,9 +206,14 @@ bool remove_module(DWORD pid, HMODULE module_handle) {
     if (unload) {
         /* injciv6 v2: ask the DLL to shut down its runtime thread and hooks first */
         hthread = CreateRemoteThread(hproc, NULL, 0, (LPTHREAD_START_ROUTINE)(void *)unload, NULL, 0, NULL);
-        if (hthread) {
-            WaitForSingleObject(hthread, 15000);
-            CloseHandle(hthread);
+        DWORD status = 0;
+        const bool stopped = hthread && WaitForSingleObject(hthread, 25000) == WAIT_OBJECT_0 &&
+            GetExitCodeThread(hthread, &status) && status == 1;
+        if (hthread) CloseHandle(hthread);
+        if (!stopped) {
+            CloseHandle(hproc);
+            SetLastError(ERROR_BUSY);
+            return false; // retain the loader reference until shutdown is confirmed
         }
         /* The runtime thread dropped its own reference; now drop the injector's LoadLibraryW reference */
         if (!is_module_loaded(pid, module_handle)) {
@@ -224,17 +229,6 @@ bool remove_module(DWORD pid, HMODULE module_handle) {
                 CloseHandle(hthread);
                 if (result) result = icv6inj_wait_gone(pid, module_handle, 5000);
             }
-        }
-    } else {
-        LPTHREAD_START_ROUTINE freelib =
-            (LPTHREAD_START_ROUTINE)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "FreeLibrary");
-        hthread = freelib ? CreateRemoteThread(hproc, NULL, 0, freelib, module_handle, 0, NULL) : NULL;
-        if (hthread) {
-            DWORD code = 0;
-            if (WaitForSingleObject(hthread, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(hthread, &code))
-                result = code != 0;
-            CloseHandle(hthread);
-            if (result) result = icv6inj_wait_gone(pid, module_handle, 3000);
         }
     }
     CloseHandle(hproc);

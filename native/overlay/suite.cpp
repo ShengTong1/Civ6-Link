@@ -240,7 +240,7 @@ bool SimNode::send_real(int chan, const Endpoint &to, const uint8_t *data, int l
 
 void SimNode::open(int chan, ChanKind kind, uint16_t port) {
     chan_port[chan] = port;
-    eng.open_channel(chan, kind, port, net->now);
+    eng.open_channel(chan, kind, port, net->now, !a4.valid() && a6.valid());
 }
 
 void SimNode::close(int chan) {
@@ -713,7 +713,7 @@ static void test_ipv6_host_mixed() {
 }
 
 /* A host and a client pinned to IPv6-only adapters never open an IPv4 game
- * socket. The session must still open on the IPv6 companion (enable_direct)
+ * socket. The session must still open on the IPv6 companion
  * and carry game data end to end. */
 static void test_ipv6_only_direct_session() {
     printf("[sim] IPv6-only host and client, session carried on the companion\n");
@@ -723,16 +723,12 @@ static void test_ipv6_only_direct_session() {
     host.eng.set_config(host_cfg(true));
     /* Host opens the game channel on its IPv6 companion only. */
     host.open(2, CHAN_GAME, 62056);
-    host.eng.set_direct_local(2, ep6("2001:db8::1", 62056));
-    host.eng.enable_direct(2);
     host.open(1, CHAN_LOBBY_HOST, 62900);
 
     SimNode client(&net, "client", nullptr, "2001:db8::2", 2);
     net.nodes.push_back(&client);
     client.eng.set_config(client_cfg(ep6("2001:db8::1", 62056), true));
     client.open(11, CHAN_GAME, 62056);
-    client.eng.set_direct_local(11, ep6("2001:db8::2", 62056));
-    client.eng.enable_direct(11);
 
     /* The client already knows the host; its first game send drives the join. */
     CHECK(client.game_send(11, vip_ep(kHostVip), bytes("CONNECT")) == SR_HANDLED);
@@ -762,6 +758,14 @@ static void test_ipv6_only_direct_session() {
     CHECK(cs.game_open);
     CHECK_EQ((int)hs.peers.size(), 1);
     CHECK(hs.peers[0].ep.family == 2); /* the real peer endpoint is IPv6 */
+    host.open(3, CHAN_LOBBY_HOST, 62999);
+    host.close(3);
+    host.eng.snapshot(hs, net.now);
+    CHECK(hs.lobby_open && hs.lobby_port == 62900);
+    host.close(1);
+    host.close(2);
+    host.eng.snapshot(hs, net.now);
+    CHECK(!hs.lobby_open && !hs.lobby_port && !hs.game_open);
 }
 
 // Only simulated peers can send. The virtual endpoints never reach Winsock.

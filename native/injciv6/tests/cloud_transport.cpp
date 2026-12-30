@@ -577,7 +577,18 @@ static void test_hook(const wchar_t *dll_path) {
         if (sink != INVALID_SOCKET) closesocket(sink);
         sink = bind_loopback(discovery_addr);
     } while (ntohs(discovery_addr.sin_port) > 65436);
-    const SOCKET probe = bind_loopback(game_addr);
+    SOCKET probe = INVALID_SOCKET;
+    const unsigned base = ntohs(discovery_addr.sin_port);
+    sockaddr_in unrelated{};
+    SOCKET listener = INVALID_SOCKET;
+    do {
+        if (listener != INVALID_SOCKET) closesocket(listener);
+        listener = bind_loopback(unrelated);
+    } while (ntohs(unrelated.sin_port) >= base && ntohs(unrelated.sin_port) < base + kLocalDiscoveryPortCount);
+    do {
+        if (probe != INVALID_SOCKET) closesocket(probe);
+        probe = bind_loopback(game_addr);
+    } while (ntohs(game_addr.sin_port) >= base && ntohs(game_addr.sin_port) < base + kLocalDiscoveryPortCount);
     const uint16_t game_port = ntohs(game_addr.sin_port);
     closesocket(probe);
     TestPipe pipe;
@@ -671,22 +682,29 @@ static void test_hook(const wchar_t *dll_path) {
     assert(reload() == 1);
     wait_dll_state(state, ICV6_DLL_ERROR);
     assert(sendto(search, reinterpret_cast<const char *>(kLobbyReq), 4, 0,
-                  reinterpret_cast<sockaddr *>(&discovery_addr), sizeof(discovery_addr)) == 4);
+                  reinterpret_cast<sockaddr *>(&discovery_addr), sizeof(discovery_addr)) == SOCKET_ERROR);
+    assert(WSAGetLastError() == WSAENETUNREACH);
     FD_ZERO(&readable);
     FD_SET(sink, &readable);
     wait = {0, 50000};
     assert(select(0, &readable, NULL, NULL, &wait) == 0);
 
-    // Ordinary unowned loopback traffic still reaches the pre-existing socket.
+    // Failed policy blocks even unregistered sockets targeting a managed port.
+    const SOCKET blocked = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(sendto(blocked, payload, sizeof(payload), 0, reinterpret_cast<sockaddr *>(&discovery_addr),
+                  sizeof(discovery_addr)) == SOCKET_ERROR);
+    closesocket(blocked);
+    // Ordinary unowned loopback traffic still works on an unrelated port.
     const SOCKET ordinary = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     assert(ordinary != INVALID_SOCKET);
-    assert(sendto(ordinary, payload, sizeof(payload), 0, reinterpret_cast<sockaddr *>(&discovery_addr),
-                  sizeof(discovery_addr)) == sizeof(payload));
+    assert(sendto(ordinary, payload, sizeof(payload), 0, reinterpret_cast<sockaddr *>(&unrelated),
+                  sizeof(unrelated)) == sizeof(payload));
     FD_ZERO(&readable);
-    FD_SET(sink, &readable);
+    FD_SET(listener, &readable);
     wait = {1, 0};
     assert(select(0, &readable, NULL, NULL, &wait) == 1);
     closesocket(ordinary);
+    closesocket(listener);
     closesocket(game);
     closesocket(search);
     closesocket(sink);

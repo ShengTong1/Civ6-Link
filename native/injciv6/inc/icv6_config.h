@@ -9,6 +9,7 @@
 
 namespace icv6 {
 
+constexpr int kLocalDiscoveryPortCount = 100;
 constexpr int kBridgeDiscoveryPortCount = 4; /* ICV6 discovery channels */
 
 struct RelayConfig {

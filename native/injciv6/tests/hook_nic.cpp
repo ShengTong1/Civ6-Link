@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 static unsigned checks;
 static unsigned raw_calls;
@@ -95,6 +96,24 @@ int main() {
     check(d_closesocket(s) == 0 && !rejected_socket(s), "close clears rejection");
 
     g_nic_pinned = true;
+    for (int delta : {3, 4, 99}) {
+        check(product_port(62900 + delta), "local discovery range");
+        g_cloud = true;
+        check(unsupported_cloud_port(62900 + delta) == (delta >= 4), "relay range");
+        if (delta >= 4) {
+            SOCKET probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            sockaddr_in bound{};
+            bound.sin_family = AF_INET;
+            bound.sin_port = htons(62900 + delta);
+            check(d_bind(probe, (sockaddr *)&bound, sizeof(bound)) == SOCKET_ERROR &&
+                  WSAGetLastError() == WSAEOPNOTSUPP && rejected_socket(probe), "cloud bind explicitly denied");
+            d_closesocket(probe);
+        }
+        g_cloud = false;
+    }
+    s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    check(!register_socket(s, CHAN_GAME, 62056) && !lookup_sock(s), "invalid pinned policy");
+    d_closesocket(s);
     check(!register_socket(INVALID_SOCKET, CHAN_GAME, 62056) && rejected_socket(INVALID_SOCKET),
           "invalid handle cannot be configured");
     check(d_sendto(INVALID_SOCKET, buf, sizeof(buf), 0, to, sizeof(dst)) == SOCKET_ERROR, "invalid handle blocked");
@@ -127,12 +146,40 @@ int main() {
     g_resolved_nic.ipv4 = addr4.sin_addr.s_addr;
     memcpy(g_resolved_nic.ipv6, &addr6.sin6_addr, 16);
     g_nic_pinned = true;
+    g_resolved_nic.ipv4 = inet_addr("192.168.1.42");
+    g_resolved_nic.ipv4_prefix = 24;
+    auto broadcasts = enumerate_broadcasts();
+    check(broadcasts.size() == 1, "one directed broadcast");
+    sockaddr_storage target{};
+    Endpoint::v4(broadcasts.front(), 62900).to_sockaddr(&target);
+    auto ip = reinterpret_cast<sockaddr_in *>(&target)->sin_addr;
+    check(ip.s_addr == inet_addr("192.168.1.255"), "directed destination byte order");
+    RecvMeta ingress{true, index4, 4};
+    memcpy(ingress.local_dst, &ip, 4);
+    check(MetaMatches(g_resolved_nic, 4, ingress), "directed ingress");
+    g_resolved_nic.ipv4 = addr4.sin_addr.s_addr;
+    g_role = ICV6_ROLE_CLIENT;
+    for (int delta : {3, 4, 99}) {
+        // Use an OS-assigned port so tests never occupy the game's actual ports.
+        SOCKET probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        check(o_bind(probe, (sockaddr *)&addr4, sizeof(addr4)) == 0, "allocate discovery test port");
+        uint16_t port = local_port_of(probe);
+        o_closesocket(probe);
+        g_disc_base = port - delta;
+        sockaddr_in bind_addr = addr4;
+        bind_addr.sin_port = htons(port);
+        s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        check(d_bind(s, (sockaddr *)&bind_addr, sizeof(bind_addr)) == 0 && lookup_sock(s) &&
+              lookup_sock(s)->kind == CHAN_LOBBY_CLIENT, "fixed client discovery source managed");
+        d_closesocket(s);
+    }
+    g_disc_base = 62900;
     s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     check(s != INVALID_SOCKET, "open pinned discovery socket");
     ms = register_socket(s, CHAN_LOBBY_CLIENT, 0);
     check(ms && ms->s6 == INVALID_SOCKET, "IPv6 is lazy");
     Endpoint loop = Endpoint::from_sockaddr((sockaddr *)&addr6, sizeof(addr6));
-    g_io.send_real(ms->chan, loop, (uint8_t *)buf, sizeof(buf));
+    check(g_io.send_real(ms->chan, loop, (uint8_t *)buf, sizeof(buf)), "first IPv6 discovery send");
     const SOCKET v6 = ms->s6.load();
     check(v6 != INVALID_SOCKET, "first IPv6 discovery publishes the companion");
     DWORD pktinfo = 0;
@@ -157,6 +204,32 @@ int main() {
     o_closesocket(peer);
     check(d_closesocket(s) == 0, "close discovery and companion");
 
+    g_resolved_nic.has_ipv4 = false;
+    SOCKET occupied = create_companion_v6(0, false);
+    check(occupied != INVALID_SOCKET, "reserve IPv6 port");
+    s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    check(!register_socket(s, CHAN_LOBBY_HOST, local_port_of(occupied)) && !lookup_sock(s) &&
+          !g_lobby_error.empty() && g_reg_count == 0, "busy companion fails before publication");
+    d_closesocket(s);
+    o_closesocket(occupied);
+    for (int i = 0; i < 3; ++i) {
+        s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        ms = register_socket(s, CHAN_GAME, 0);
+        check(ms && ms->s6 != INVALID_SOCKET, "IPv6-only companion");
+        EngineSnapshot snapshot;
+        engine.snapshot(snapshot, now_ms());
+        check(snapshot.game_open, "direct session open");
+        engine.set_config(engine.config());
+        check(engine.on_game_send(ms->chan, loop, (uint8_t *)buf, sizeof(buf), now_ms()) == SR_DROPPED,
+              "config refresh preserves companion ownership");
+        std::thread ticks([&] { for (int j = 0; j < 500; ++j) engine.tick(now_ms()); });
+        check(d_closesocket(s) == 0, "concurrent close");
+        ticks.join();
+        engine.snapshot(snapshot, now_ms());
+        check(!snapshot.game_open && !lookup_sock(s), "direct owner retired");
+    }
+    g_resolved_nic.has_ipv4 = true;
+
     g_resolved_nic.has_ipv6 = false;
     s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     ms = register_socket(s, CHAN_LOBBY_CLIENT, 0);
@@ -164,6 +237,11 @@ int main() {
           "IPv6 setup failure leaves no published socket");
     check(d_closesocket(s) == 0, "close IPv4-only discovery");
     check(raw_calls == 0, "no raw traffic under fixed policy");
+    HANDLE stalled = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    check(stalled != nullptr, "create stalled runtime fixture");
+    icv6_set_runtime_thread(stalled);
+    check(!icv6_request_stop_and_wait(0) && g_rt_thread.load() == stalled, "timeout retains runtime handle");
+    check(SetEvent(stalled) && icv6_request_stop_and_wait(100) && !g_rt_thread.load(), "retry joins runtime once");
     WSACleanup();
     printf("Hook NIC regression passed (%u checks)\n", checks);
 }

@@ -24,7 +24,7 @@ func overlayReport(out []byte) (string, error) {
 	var sets, checks, fails, frames, ab, ba, fastAB, fastBA int
 	const format = "CL-OVERLAY-1 %d %d %d %d %d %d %d %d"
 	n, err := fmt.Sscanf(line, format, &sets, &checks, &fails, &frames, &ab, &ba, &fastAB, &fastBA)
-	if err != nil || n != 8 || fmt.Sprintf(format, sets, checks, fails, frames, ab, ba, fastAB, fastBA) != line || sets != 9 || checks < 1456 || fails != 0 || frames < 56 ||
+	if err != nil || n != 8 || fmt.Sprintf(format, sets, checks, fails, frames, ab, ba, fastAB, fastBA) != line || sets != 10 || checks < 1470 || fails != 0 || frames < 56 ||
 		ab < 40 || ba < 40 || fastAB <= ab || fastBA <= ba || fastAB > 60 || fastBA > 60 {
 		return "", errors.New("覆盖网自测结果不完整或未通过")
 	}

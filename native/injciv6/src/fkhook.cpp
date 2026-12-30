@@ -137,6 +137,13 @@ static std::atomic<int> g_cloud_state{ICV6_DLL_INIT};
 
 /* config / status (g_cfg_cs) */
 static CritSec g_cfg_cs;
+static CritSec g_channel_cs; // serialize open and close outside registry and policy locks
+static std::string g_game_error, g_lobby_error; // guarded by g_cfg_cs
+static void channel_error(ChanKind kind, const char *message) {
+    CsGuard policy(g_cfg_cs);
+    (kind == CHAN_GAME ? g_game_error : g_lobby_error) = message;
+    g_ipc_dirty = true;
+}
 static Config g_cfg;
 static EngineConfig g_ecfg;
 static std::string g_last_error;
@@ -355,6 +362,7 @@ public:
                 SOCKET n = create_companion_v6(ms->kind == CHAN_LOBBY_CLIENT ? 0 : ms->port, true);
                 if (n == INVALID_SOCKET) {
                     g_last_wsa = WSAGetLastError();
+                    channel_error(ms->kind, "IPv6 伴随套接字创建失败，请检查网卡和端口");
                     return false;
                 }
                 SOCKET expected = INVALID_SOCKET;
@@ -376,6 +384,7 @@ public:
             int e = WSAGetLastError();
             if (e != WSAEWOULDBLOCK) {
                 g_last_wsa = e;
+                if (g_nic_pinned) channel_error(ms->kind, "指定网卡发送失败，请检查路由和地址");
                 LOGD("hook: send to %s failed, error %d", to.str().c_str(), e);
             }
             return false;
@@ -430,13 +439,17 @@ static void reject_socket(SOCKET s) {
 }
 
 static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
+    CsGuard lifetime(g_channel_cs);
+    bool direct = false;
     MSPtr ms;
     {
         CsGuard policy(g_cfg_cs);
         MSPtr existing = lookup_sock(s);
         if (existing) return existing;
         if (rejected_socket(s)) return MSPtr();
-        if (g_nic_failed) {
+        if (g_nic_failed || !is_udp(s) || (g_nic_pinned && (!g_resolved_nic.valid ||
+            (!nic_has_ipv4(g_resolved_nic) && !g_resolved_nic.has_ipv6)))) {
+            channel_error(kind, "套接字或指定网卡无效");
             reject_socket(s);
             return MSPtr();
         }
@@ -451,35 +464,20 @@ static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
             if (!ConfigureManagedSocket(s, 4, g_resolved_nic, err)) {
                 LOGE("hook: configure game socket %llu for pinned NIC failed: %s",
                      (unsigned long long)s, err.c_str());
+                channel_error(kind, "无法为游戏套接字配置指定网卡");
                 reject_socket(s);
                 return MSPtr();
             }
         }
         if (!g_cloud && (kind == CHAN_GAME || kind == CHAN_LOBBY_HOST)) {
             ms->s6 = create_companion_v6(port, kind == CHAN_GAME && g_role.load() == ICV6_ROLE_CLIENT);
-            if (ms->s6 == INVALID_SOCKET)
-                LOGD("hook: IPv6 companion for port %u unavailable (error %d)", port, WSAGetLastError());
-            /* A pinned adapter without IPv4 carries the whole game session on
-             * the IPv6 companion, so the engine must not wait for IPv4 traffic
-             * on the game socket before it opens the session. */
-            if (kind == CHAN_GAME && g_nic_pinned && !nic_has_ipv4(g_resolved_nic) && ms->s6 != INVALID_SOCKET) {
-                SrwExclusive g(&g_reg_lock);
-                ms->chan = g_next_chan++;
-                g_by_sock[s] = ms;
-                g_by_chan[ms->chan] = ms;
-                g_reg_count = (int)g_by_chan.size();
-                sockaddr_storage ss;
-                int sl = sizeof(ss);
-                if (getsockname(ms->s6.load(), (sockaddr *)&ss, &sl) == 0) {
-                    Endpoint local = Endpoint::from_sockaddr((sockaddr *)&ss, sl);
-                    g_engine->open_channel(ms->chan, kind, port, now_ms());
-                    g_engine->set_direct_local(ms->chan, local);
-                    g_engine->enable_direct(ms->chan);
-                    LOGI("hook: IPv6-only pinned session on companion %s (channel %d)", local.str().c_str(), ms->chan);
-                }
-                g_ipc_dirty = true;
-                if (g_wake) SetEvent(g_wake);
-                return ms;
+            direct = g_nic_pinned && !nic_has_ipv4(g_resolved_nic);
+            if ((direct || g_cfg.mode == ICV6_MODE_IPV6) &&
+                (ms->s6 == INVALID_SOCKET || !local_port_of(ms->s6.load()))) {
+                if (ms->s6 != INVALID_SOCKET) o_closesocket(ms->s6.exchange(INVALID_SOCKET));
+                channel_error(kind, "IPv6 伴随套接字绑定失败，请检查网卡和端口占用");
+                reject_socket(s);
+                return {};
             }
         }
         SrwExclusive g(&g_reg_lock);
@@ -488,7 +486,8 @@ static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
         g_by_chan[ms->chan] = ms;
         g_reg_count = (int)g_by_chan.size();
     }
-    g_engine->open_channel(ms->chan, kind, port, now_ms());
+    g_engine->open_channel(ms->chan, kind, port, now_ms(), direct);
+    channel_error(kind, "");
     const char *kn = kind == CHAN_GAME ? "game" : (kind == CHAN_LOBBY_HOST ? "lobby-host" : "lobby-search");
     LOGI("hook: managing %s socket %llu (port %u, channel %d, IPv6 %s)", kn, (unsigned long long)s, port, ms->chan,
          ms->s6.load() != INVALID_SOCKET ? "yes" : "no");
@@ -525,7 +524,12 @@ static bool looks_like_discovery(const Endpoint &to, const uint8_t *data, int le
 
 static bool product_port(uint16_t port) {
     const uint16_t base = g_disc_base.load();
-    return port == g_game_port.load() || (port >= base && port < base + kBridgeDiscoveryPortCount);
+    return port == g_game_port.load() || (port >= base && port < base + kLocalDiscoveryPortCount);
+}
+
+static bool unsupported_cloud_port(uint16_t port) {
+    const int index = int(port) - g_disc_base.load();
+    return g_cloud && port != g_game_port.load() && index >= kBridgeDiscoveryPortCount && index < kLocalDiscoveryPortCount;
 }
 
 static bool strict_policy() { return g_nic_pinned || g_nic_failed; }
@@ -548,6 +552,10 @@ static Route route_send(SOCKET s, const sockaddr *to, int tolen, const uint8_t *
         return g_cloud && ms ? ROUTE_HANDLED : ROUTE_SYSTEM;
     ErrorPreserver ep;
     Endpoint dst = Endpoint::from_sockaddr(to, tolen);
+    if (unsupported_cloud_port(dst.port) && (ms || looks_like_discovery(dst, data, len))) {
+        channel_error(CHAN_LOBBY_CLIENT, "云中继仅支持前四个发现端口");
+        return ROUTE_DENIED;
+    }
     if (!ms) {
         uint32_t a = dst.v4_u32();
         if (vip_in_net(a) || disc_in_net(a)) {
@@ -564,8 +572,9 @@ static Route route_send(SOCKET s, const sockaddr *to, int tolen, const uint8_t *
             if (!discovery || !is_udp(s)) return ROUTE_SYSTEM;
             uint16_t port = ensure_bound(s);
             if (!port) {
-                if (strict_policy()) reject_socket(s);
-                return strict_policy() ? ROUTE_DENIED : (g_cloud ? ROUTE_HANDLED : ROUTE_SYSTEM);
+                channel_error(CHAN_LOBBY_CLIENT, "发现端口绑定失败");
+                reject_socket(s);
+                return ROUTE_DENIED;
             }
         }
         ms = register_socket(s, CHAN_LOBBY_CLIENT, local_port_of(s));
@@ -702,6 +711,13 @@ static int WINAPI d_bind(SOCKET s, const sockaddr *addr, int addrlen) {
         return o_bind(s, addr, addrlen);
     uint16_t port = Endpoint::from_sockaddr(addr, addrlen).port;
     if (!product_port(port) || !is_udp(s)) return o_bind(s, addr, addrlen);
+    const ChanKind kind = port == g_game_port.load() ? CHAN_GAME :
+        (g_role.load() == ICV6_ROLE_CLIENT ? CHAN_LOBBY_CLIENT : CHAN_LOBBY_HOST);
+    if (unsupported_cloud_port(port)) {
+        channel_error(kind, "云中继仅支持前四个发现端口");
+        reject_socket(s);
+        return nic_error(WSAEOPNOTSUPP);
+    }
     {
         CsGuard policy(g_cfg_cs);
         const bool wrong_source = g_nic_pinned &&
@@ -710,14 +726,19 @@ static int WINAPI d_bind(SOCKET s, const sockaddr *addr, int addrlen) {
              (((const sockaddr_in *)addr)->sin_addr.s_addr != INADDR_ANY &&
               ((const sockaddr_in *)addr)->sin_addr.s_addr != g_resolved_nic.ipv4));
         if (rejected_socket(s) || g_nic_failed || wrong_source) {
+            channel_error(kind, "绑定地址与指定网卡不匹配");
             reject_socket(s);
             return nic_error();
         }
     }
     int r = o_bind(s, addr, addrlen);
-    if (r != 0 || addr->sa_family != AF_INET) return r;
-    const ChanKind lobby_kind = g_cloud && g_role.load() == ICV6_ROLE_CLIENT ? CHAN_LOBBY_CLIENT : CHAN_LOBBY_HOST;
-    if (!register_socket(s, port == g_game_port.load() ? CHAN_GAME : lobby_kind, port)) return nic_error();
+    if (r != 0) {
+        ErrorPreserver preserve;
+        channel_error(kind, "游戏或发现端口绑定失败，请检查端口占用");
+        return r;
+    }
+    if (addr->sa_family != AF_INET) return r;
+    if (!register_socket(s, kind, port)) return nic_error();
     return 0;
 }
 
@@ -1029,6 +1050,7 @@ static int WINAPI d_ioctlsocket(SOCKET s, long cmd, u_long *argp) {
 
 static int WINAPI d_closesocket(SOCKET s) {
     InflightGuard ig;
+    CsGuard lifetime(g_channel_cs);
     if (g_reg_count.load() > 0) {
         MSPtr ms = lookup_sock(s);
         if (ms) {
@@ -1122,17 +1144,25 @@ static bool install_hooks() {
     return true;
 }
 
-static void remove_hooks() {
+static void drain_hooks() {
     g_hooks_on = false;
     if (!g_mh_initialized) return;
-    MH_DisableHook(MH_ALL_HOOKS);
+    while (MH_DisableHook(MH_ALL_HOOKS) != MH_OK) {
+        LOGE("hook: disable failed, retaining runtime for retry");
+        Sleep(1000);
+    }
     /* wait for threads still running inside a detour (blocking calls bail out on g_stop) */
     for (int round = 0; round < 2; round++) {
         uint64_t start = now_ms();
         while (g_inflight.load() > 0 && now_ms() - start < 5000) Sleep(2);
         Sleep(20);
     }
-    if (g_inflight.load() > 0) LOGE("hook: %ld calls still in flight at unload", g_inflight.load());
+    if (g_inflight.load() > 0) LOGE("hook: calls still in flight, retaining runtime until drained; retry unload");
+    while (g_inflight.load() > 0) Sleep(20);
+}
+
+static void remove_hooks() {
+    if (!g_mh_initialized) return;
     MH_Uninitialize();
     g_mh_initialized = false;
     resolve_originals(); /* never leave o_* pointing at freed MinHook trampolines */
@@ -1173,6 +1203,8 @@ static bool resolve_host(const Config &c, std::vector<Endpoint> &out, std::strin
     for (ADDRINFOW *p = res; p; p = p->ai_next) {
         Endpoint e = Endpoint::from_sockaddr(p->ai_addr, (int)p->ai_addrlen);
         if (!e.valid()) continue;
+        const uint8_t unspecified[16]{};
+        if (memcmp(e.addr, unspecified, e.addr_len()) == 0) continue;
         if (e.family == 1 && (vip_in_net(e.v4_u32()) || disc_in_net(e.v4_u32()))) {
             err = "房主地址不能是虚拟 IP (169.254.253/254.x)";
             continue;
@@ -1207,7 +1239,7 @@ static std::vector<uint32_t> enumerate_broadcasts() {
     ResolvedNIC nic;
     if (nic_pinned_active(nic)) {
         uint32_t b = 0;
-        if (PinnedDirectedBroadcast(nic, b)) out.push_back(b);
+        if (PinnedDirectedBroadcast(nic, b)) out.push_back(ntohl(b));
         return out;
     }
     ULONG sz = 16 * 1024;
@@ -1308,7 +1340,8 @@ static void reload_config(bool is_reload) {
         nic_err = err;
     } else if (!c.cloud && nic_pol.mode == NIC_PINNED) {
         resolved = ResolvePinnedNIC(nic_pol);
-        if (resolved.valid && (resolved.has_ipv4 || resolved.has_ipv6)) {
+        if (resolved.valid && (c.mode == ICV6_MODE_IPV6 ? resolved.has_ipv6 :
+            c.mode == ICV6_MODE_IPV4 ? resolved.has_ipv4 : resolved.has_ipv4 || resolved.has_ipv6)) {
             nic_pinned = true;
             LOGI("config: NIC pinned -> %s", ResolvedNICSummary(resolved).c_str());
         } else {
@@ -1341,14 +1374,14 @@ static void reload_config(bool is_reload) {
     std::string rerr;
     bool is_name = false;
     bool rok = c.cloud || (!nic_failed && resolve_host(c, hosts, rerr, is_name, nic_pinned ? &resolved : nullptr));
+    if (!c.cloud && c.mode == ICV6_MODE_IPV6 && c.role == ICV6_ROLE_CLIENT && hosts.empty() && rok) {
+        rok = false;
+        rerr = "IPv6 客机需要明确的房主地址";
+    }
     if (!rok && !nic_failed) LOGE("config: %s", rerr.c_str());
 
-    std::vector<uint32_t> bcast;
-    {
-        CsGuard g(g_cfg_cs);
-        bcast = g_ecfg.bcast_v4;
-    }
-    EngineConfig ec = make_engine_config(c, hosts, c.cloud ? std::vector<uint32_t>{} : bcast);
+    // Enumerate only after the selected policy is installed, including the first tick.
+    EngineConfig ec = make_engine_config(c, hosts, c.cloud || nic_failed ? std::vector<uint32_t>{} : enumerate_broadcasts());
     SrwExclusive relay_dispatch(&g_relay_dispatch_lock);
     const bool keep_relay = err.empty() && c.relay == g_active_relay && c.role == g_active_relay_role &&
                             c.discovery_port_base == g_active_relay_disc_base;
@@ -1477,6 +1510,7 @@ static void publish_ipc() {
         CsGuard g(g_cfg_cs);
         c = g_cfg;
         last_err = g_last_error;
+        if (last_err.empty()) last_err = g_game_error.empty() ? g_lobby_error : g_game_error;
         reloads = g_reload_count;
         cfg_err = g_config_error;
         res_fail = g_resolve_failed;
@@ -1498,6 +1532,7 @@ static void publish_ipc() {
     bool hooks = g_hooks_on.load();
     ipc_write([&](ICV6State *s) {
         if (!hooks) s->dll_state = g_stop ? ICV6_DLL_UNLOADING : ICV6_DLL_ERROR;
+        else if (cfg_err || res_fail || nic_failed || !last_err.empty()) s->dll_state = ICV6_DLL_ERROR;
         else if (c.cloud && g_cloud_state.load() != ICV6_DLL_READY) s->dll_state = (uint8_t)g_cloud_state.load();
         else if (snap.game_open) s->dll_state = snap.role == ICV6_ROLE_HOST ? ICV6_DLL_HOST_ACTIVE : ICV6_DLL_CLIENT_ACTIVE;
         else if (snap.lobby_open) s->dll_state = ICV6_DLL_HOST_ACTIVE;
@@ -1791,10 +1826,6 @@ DWORD WINAPI icv6_runtime_thread(LPVOID param) {
 
     g_relay = new RelayTransport;
     g_engine = new OverlayEngine(&g_io);
-    {
-        CsGuard g(g_cfg_cs);
-        g_ecfg.bcast_v4 = enumerate_broadcasts();
-    }
     /* Initialize MinHook & Winsock trampolines before reload_config() so Patch 3 can create its hook cleanly
      * (Winsock detours stay pass-through until g_hooks_on = ok below). */
     bool ok = install_hooks();
@@ -1830,11 +1861,12 @@ DWORD WINAPI icv6_runtime_thread(LPVOID param) {
     LOGI("injciv6 unloading...");
     if (ipc_reload_event()) SetEvent(ipc_reload_event());
     if (ctl) {
-        WaitForSingleObject(ctl, 15000);
+        if (WaitForSingleObject(ctl, 10000) != WAIT_OBJECT_0) {
+            LOGE("control thread still running; retaining runtime, retry unload");
+            while (WaitForSingleObject(ctl, 1000) != WAIT_OBJECT_0) Sleep(20);
+        }
         CloseHandle(ctl);
     }
-    g_relay->stop();
-    g_engine->relay_disconnected();
     /* Wake any threads blocked inside d_select / d_recvfrom before waiting for inflight detours */
     {
         std::vector<int> chans;
@@ -1845,6 +1877,9 @@ DWORD WINAPI icv6_runtime_thread(LPVOID param) {
                 SetEvent(kv.second->ev);
             }
         }
+        drain_hooks();
+        g_relay->stop();
+        g_engine->relay_disconnected();
         for (int ch : chans) g_engine->close_channel(ch, now_ms());
     }
     /* Revert byte patches and remove Patch 3 MinHook detour before MH_Uninitialize(). */
@@ -1874,16 +1909,18 @@ void icv6_set_runtime_thread(HANDLE h) { g_rt_thread.store(h, std::memory_order_
 
 void icv6_request_stop() {
     g_stop = true;
-    if (g_wake) SetEvent(g_wake);
+    // Runtime polls every 20 ms. A retry must not signal a closing wake handle.
 }
 
-void icv6_request_stop_and_wait(DWORD timeout_ms) {
-    icv6_request_stop();
-    HANDLE t = g_rt_thread.exchange(NULL, std::memory_order_acq_rel);
-    if (t) {
-        WaitForSingleObject(t, timeout_ms);
-        CloseHandle(t);
-    }
+bool icv6_request_stop_and_wait(DWORD timeout_ms) {
+    static SRWLOCK stopping = SRWLOCK_INIT;
+    if (!TryAcquireSRWLockExclusive(&stopping)) return false;
+    HANDLE t = g_rt_thread.load();
+    if (t) icv6_request_stop();
+    const bool done = t && WaitForSingleObject(t, timeout_ms) == WAIT_OBJECT_0;
+    if (done) CloseHandle(g_rt_thread.exchange(NULL));
+    ReleaseSRWLockExclusive(&stopping);
+    return done;
 }
 
 bool icv6_hooks_active() { return g_hooks_on.load(); }

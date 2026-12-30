@@ -101,7 +101,11 @@ static void test_discovery(uint16_t bridge_base) {
 
     Endpoint extra_slot = Endpoint::v4(0xFFFFFFFFu, 62904);
     assert(client.on_game_send(lobby, extra_slot, kLobbyReq, sizeof(kLobbyReq), 2100) == SR_HANDLED);
-    assert(client_io.sent.empty());
+    if (bridge_base) assert(client_io.sent.empty());
+    else {
+        assert(client_io.sent.size() == 1 && client_io.sent.front().endpoint.port == 62904);
+        client_io.sent.clear();
+    }
 
     const Endpoint room = Endpoint::v4(kHostVip, advertised_port);
     assert(client.on_game_send(game, room, kLobbyReq, sizeof(kLobbyReq), 2200) == SR_HANDLED);

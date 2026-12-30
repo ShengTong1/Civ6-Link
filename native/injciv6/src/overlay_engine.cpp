@@ -75,15 +75,6 @@ void OverlayEngine::set_config(const EngineConfig &cfg) {
         clear_relay_session();
         game_role_ = cfg_.role;
     }
-    /* A direct game-to-host endpoint is only meaningful when the host address is
-     * pinned. Otherwise an IPv6-only client would wait for a game send that can
-     * never happen on its IPv4-only game socket. */
-    if (!hosts_changed && cfg_.host_eps.empty()) {
-        direct_ep_ = {};
-        game_chan_ = -1;
-        for (auto &kv : chans_)
-            if (kv.second.kind == CHAN_GAME) game_chan_ = kv.first;
-    }
     if (hosts_changed) {
         /* forget discovered candidates that are not the active host, the new
          * address gets the canonical 169.254.254.1 presentation */
@@ -102,43 +93,6 @@ EngineConfig OverlayEngine::config() {
 void OverlayEngine::set_timing(const EngineTiming &t) {
     CsGuard g(cs_);
     t_ = t;
-}
-
-void OverlayEngine::set_direct_local(int chan, const Endpoint &local) {
-    CsGuard g(cs_);
-    auto it = chans_.find(chan);
-    if (it == chans_.end()) return;
-    it->second.local_ep = local;
-}
-
-void OverlayEngine::enable_direct(int chan) {
-    CsGuard g(cs_);
-    auto it = chans_.find(chan);
-    if (it == chans_.end() || it->second.kind != CHAN_GAME) return;
-    if (direct_ep_.valid() || chan == game_chan_) return;
-    direct_ep_ = it->second.local_ep;
-    direct_chan_ = chan;
-    game_role_ = cfg_.role;
-    game_port_ = it->second.port;
-    if (game_chan_ < 0) game_chan_ = chan;
-    if (game_role_ == ICV6_ROLE_HOST) {
-        host_reset_session(0);
-        LOGI("overlay: host direct session on %s (port %u), host VIP %s", direct_ep_.str().c_str(), it->second.port,
-             vip_str(kHostVip).c_str());
-    } else {
-        client_reset_session();
-        host_selected_ = false;
-        if (!cfg_.host_eps.empty()) {
-            /* the configured host is the only target reachable on the companion */
-            bool found = false;
-            for (const Endpoint &h : cfg_.host_eps)
-                if (h.same_addr(direct_ep_)) found = true;
-            if (found) {
-                client_select_host(direct_ep_, kHostVip, 0);
-            }
-        }
-        LOGI("overlay: client direct session on %s (port %u)", direct_ep_.str().c_str(), it->second.port);
-    }
 }
 
 uint8_t OverlayEngine::hdr_flags_host() const {
@@ -180,19 +134,12 @@ void OverlayEngine::track_native(const Endpoint &ep, bool rx, int len, uint64_t 
 
 /* ============================ channels ============================ */
 
-void OverlayEngine::open_channel(int chan, ChanKind kind, uint16_t local_port, uint64_t now) {
+void OverlayEngine::open_channel(int chan, ChanKind kind, uint16_t local_port, uint64_t now, bool direct) {
     CsGuard g(cs_);
     chans_[chan] = Chan{kind, local_port};
     switch (kind) {
     case CHAN_GAME:
-        if (direct_ep_.valid()) {
-            /* The IPv6 companion already carries this session; this socket
-             * only serves game traffic. */
-            direct_chan_ = chan;
-            LOGI("overlay: game socket opened on port %u, continuing the %s session on %s", local_port,
-                 is_host_role() ? "host" : "client", direct_ep_.str().c_str());
-            break;
-        }
+        direct_ = direct;
         game_chan_ = chan;
         game_port_ = local_port;
         game_role_ = cfg_.role;
@@ -223,13 +170,7 @@ void OverlayEngine::close_channel(int chan, uint64_t now) {
     auto it = chans_.find(chan);
     if (it == chans_.end()) return;
     ChanKind kind = it->second.kind;
-    if (chan != game_chan_) {
-        if (direct_ep_.valid() && chan == direct_chan_) {
-            direct_ep_ = {};
-            direct_chan_ = -1;
-            if (game_chan_ < 0) game_chan_ = chan;
-        }
-    } else if (kind == CHAN_GAME) {
+    if (kind == CHAN_GAME && chan == game_chan_) {
         if (game_role_ == ICV6_ROLE_HOST) {
             uint8_t b[kLeaveLen];
             write_hdr(b, MSG_LEAVE, hdr_flags_host());
@@ -252,26 +193,20 @@ void OverlayEngine::close_channel(int chan, uint64_t now) {
         }
         game_chan_ = -1;
         game_role_ = cfg_.role;
-        if (direct_ep_.valid()) {
-            /* the companion socket keeps the session, and the next game socket
-             * takes over the role without waiting for IPv4 traffic */
-            direct_chan_ = -1;
-            game_chan_ = chan;
-        }
+        direct_ = false;
         game_port_ = 0;
         relay_resume_host_ = {};
         natives_.clear();
     } else if (kind == CHAN_LOBBY_HOST && chan == lobby_host_chan_) {
         lobby_host_chan_ = -1;
         lobby_port_ = 0;
-        if (cfg_.cloud) {
-            for (const auto &kv : chans_) {
-                if (kv.first == chan || kv.second.kind != CHAN_LOBBY_HOST) continue;
-                lobby_host_chan_ = kv.first;
-                lobby_port_ = kv.second.port;
-                break;
-            }
-        } else {
+        for (const auto &kv : chans_) {
+            if (kv.first == chan || kv.second.kind != CHAN_LOBBY_HOST) continue;
+            lobby_host_chan_ = kv.first;
+            lobby_port_ = kv.second.port;
+            break;
+        }
+        if (!cfg_.cloud && lobby_host_chan_ < 0) {
             disc_by_ep_.clear();
             disc_by_vip_.clear();
         }
@@ -286,6 +221,8 @@ void OverlayEngine::close_channel(int chan, uint64_t now) {
         }
     }
     chans_.erase(it);
+    if (kind == CHAN_LOBBY_CLIENT && std::none_of(chans_.begin(), chans_.end(),
+            [](const auto &entry) { return entry.second.kind == CHAN_LOBBY_CLIENT; })) last_search_ = 0;
     delayed_.erase(std::remove_if(delayed_.begin(), delayed_.end(),
                                   [chan](const DelayedRaw &d) { return d.chan == chan; }),
                    delayed_.end());
@@ -300,7 +237,7 @@ SendResult OverlayEngine::on_game_send(int chan, const Endpoint &to, const uint8
     if (to.family == 2) {
         /* Native IPv6 traffic the game sends on its own: never overlay it. */
         if (it == chans_.end() || it->second.kind != CHAN_GAME) return SR_PASSTHROUGH;
-        if (chan == direct_chan_) {
+        if (direct_ && chan == game_chan_) {
             /* companion traffic generated by the engine would never be passed in here */
             return SR_DROPPED;
         }
@@ -358,7 +295,7 @@ void OverlayEngine::on_real_receive(int chan, const Endpoint &from, const uint8_
     /* A direct (IPv6 companion) session receives only overlay traffic: the
      * game's own IPv4 socket serves native LAN traffic and is not represented
      * on this channel. */
-    if (direct_ep_.valid() && chan == direct_chan_ && !is_overlay_any_version(data, len)) {
+    if (direct_ && chan == game_chan_ && !is_overlay_any_version(data, len)) {
         stats_.dropped++;
         return;
     }
@@ -374,8 +311,6 @@ void OverlayEngine::on_real_receive(int chan, const Endpoint &from, const uint8_
     }
     switch (kind) {
     case CHAN_GAME:
-        /* The IPv6 companion (direct_ep_) reports on direct_chan_; the game
-         * socket may report the same session on game_chan_ until it exists. */
         if (is_host_role()) host_game_receive(chan, from, data, len, now);
         else client_game_receive(chan, from, data, len, now);
         break;
@@ -390,7 +325,7 @@ void OverlayEngine::clear_relay_session() {
     client_reset_session();
     host_selected_ = false;
     host_ep_ = {};
-    direct_ep_ = {};
+    direct_ = false;
     /* keep the game channel, it belongs to a live socket */
     game_chan_ = -1;
     for (const auto &kv : chans_)
@@ -459,7 +394,7 @@ bool OverlayEngine::relay_peer_gone(uint32_t peer, uint64_t now) {
 void OverlayEngine::on_relay_receive(uint8_t channel, uint32_t peer, const uint8_t *p, int len, uint64_t now) {
     CsGuard g(cs_);
     const bool host = cfg_.role == ICV6_ROLE_HOST;
-    const int gchan = game_chan_ >= 0 ? game_chan_ : direct_chan_;
+    const int gchan = game_chan_;
     if (!cfg_.cloud || !relay_local_peer_ || !relay_host_peer_ || !peer || peer == relay_local_peer_ ||
         (!host && peer != relay_host_peer_) || channel > kBridgeDiscoveryPortCount ||
         len > kRelayHdrLen + kMaxPayload || !is_overlay(p, len)) {
@@ -534,7 +469,7 @@ void OverlayEngine::handle_probe(int chan, const Endpoint &from, const uint8_t *
 void OverlayEngine::tick(uint64_t now) {
     CsGuard g(cs_);
     fire_delayed(now);
-    if (game_chan_ >= 0 || direct_ep_.valid()) {
+    if (game_chan_ >= 0) {
         if (is_host_role()) host_tick(now);
         else client_tick(now);
     }
@@ -636,7 +571,7 @@ int OverlayEngine::build_peer_entries(uint8_t *out, int max_entries) {
         e.peer_flags = hp.p2p_capable ? PF_P2P_CAPABLE : 0;
         /* A host pinned to one address cannot offer its own endpoint as a
          * direct target; clients reach it through the host relay. */
-        if (!hp.ep.is_relay() && !direct_ep_.valid()) {
+        if (!hp.ep.is_relay() && !direct_) {
             e.addr_family = hp.ep.family;
             e.observed_port = hp.ep.port;
             memcpy(e.observed_addr, hp.ep.addr, 16);
@@ -672,7 +607,7 @@ void OverlayEngine::host_broadcast_table(uint64_t now) {
     put32(b + 12, table_seq_);
     int n = build_peer_entries(b + kPeerTableHdrLen, kMaxPeerEntries);
     b[16] = (uint8_t)n;
-    for (auto &kv : hpeers_) send(game_chan_ >= 0 ? game_chan_ : direct_chan_, kv.second.ep, b,
+    for (auto &kv : hpeers_) send(game_chan_, kv.second.ep, b,
                                   kPeerTableHdrLen + n * kPeerEntryLen);
 }
 
@@ -1008,7 +943,7 @@ void OverlayEngine::host_tick(uint64_t now) {
             put32(b + 16, epoch_);
             put32(b + 20, ++hp.ping_seq);
             put64(b + 24, now);
-            send(game_chan_ >= 0 ? game_chan_ : direct_chan_, hp.ep, b, kP2PLen);
+            send(game_chan_, hp.ep, b, kP2PLen);
         }
     }
     for (auto it = vip_cooldown_.begin(); it != vip_cooldown_.end();) {
@@ -1022,7 +957,7 @@ void OverlayEngine::host_tick(uint64_t now) {
 void OverlayEngine::client_reset_session() {
     joined_ = false;
     /* A pinned direct endpoint (IPv6 companion) is kept; a negotiated host is not. */
-    if (!direct_ep_.valid()) host_selected_ = false;
+    host_selected_ = false;
     local_vip_ = 0;
     c_epoch_ = 0;
     c_table_seq_ = 0;
@@ -1517,7 +1452,7 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
         for (uint32_t b : cfg_.bcast_v4)
             if (b == a) { bcast = true; break; }
     bool is_disc = len >= 4 && memcmp(data, kLobbyReq, 4) == 0 && bcast && to.port >= cfg_.disc_base &&
-                   to.port <= cfg_.disc_base + 99;
+                   to.port < cfg_.disc_base + kLocalDiscoveryPortCount;
     if (!is_disc) return SR_PASSTHROUGH;
     last_search_ = now;
     int idx = to.port - cfg_.disc_base;
@@ -1565,7 +1500,7 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
     }
 
     if (!cfg_.host_eps.empty()) {
-        if (idx < 4) {
+        if (idx < kLocalDiscoveryPortCount) {
             for (const Endpoint &h : cfg_.host_eps) {
                 Endpoint t = h;
                 t.port = to.port;
@@ -1599,7 +1534,7 @@ void OverlayEngine::client_lobby_receive(int chan, const Endpoint &from, const u
         uint16_t gport = get16(p + 12);
         Endpoint game_ep = from;
         game_ep.port = gport ? gport : cfg_.host_port;
-        if (direct_ep_.valid() && !host_ep_configured(game_ep)) {
+        if (direct_ && !host_ep_configured(game_ep)) {
             /* Only the configured host is reachable on the pinned companion. */
             stats_.dropped++;
             return;
@@ -1645,7 +1580,7 @@ void OverlayEngine::snapshot(EngineSnapshot &out, uint64_t now) {
     CsGuard g(cs_);
     out = EngineSnapshot();
     out.role = game_chan_ >= 0 ? game_role_ : cfg_.role;
-    out.game_open = game_chan_ >= 0 || direct_ep_.valid();
+    out.game_open = game_chan_ >= 0;
     out.lobby_open = lobby_host_chan_ >= 0;
     out.searching = last_search_ && now - last_search_ < t_.search_flag;
     out.game_port = game_port_;
@@ -1673,7 +1608,7 @@ void OverlayEngine::snapshot(EngineSnapshot &out, uint64_t now) {
         out.joined = joined_;
         out.host_alive = joined_;
         out.host_rtt = host_rtt_;
-        if (host_selected_ && (game_chan_ >= 0 || direct_ep_.valid())) {
+        if (host_selected_ && (game_chan_ >= 0)) {
             PeerView v;
             v.vip = kHostVip;
             v.is_host = true;
