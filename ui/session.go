@@ -65,6 +65,9 @@ func (a *app) readRequest() (startRequest, error) {
 		return req, err
 	}
 	req.nic = sel
+	if a.usingIPv6() {
+		return a.readIPv6Request(req, sel)
+	}
 	if !req.cloud {
 		resolved, err := resolveNICSelection(sel)
 		if err != nil {
@@ -104,6 +107,34 @@ func (a *app) readRequest() (startRequest, error) {
 		return req, errors.New("请填写服务器管理员提供的开房密钥。")
 	}
 	req.admin = relay.Credential(key)
+	return req, nil
+}
+
+// readIPv6Request builds a direct IPv6 session request. The host shares its
+// adapter's IPv6 address; the guest pastes an IPv6 address or an ICV6 share code.
+// Every failure returns a clear message so the UI never fails silently.
+func (a *app) readIPv6Request(req startRequest, sel nicSelection) (startRequest, error) {
+	if req.host {
+		resolved, err := validateIPv6Host(sel)
+		if err != nil {
+			return req, err
+		}
+		cfg, err := buildIPv6DirectConfig(true, "", 0, resolved)
+		if err != nil {
+			return req, &playIssue{"无法准备 IPv6 直连房主配置。", err}
+		}
+		req.direct = cfg
+		return req, nil
+	}
+	input, resolved, err := validateIPv6Guest(sel, a.controls().code.Text())
+	if err != nil {
+		return req, err
+	}
+	cfg, err := buildIPv6DirectConfig(false, input.Host, input.Port, resolved)
+	if err != nil {
+		return req, &playIssue{"无法准备 IPv6 直连客机配置。", err}
+	}
+	req.direct = cfg
 	return req, nil
 }
 

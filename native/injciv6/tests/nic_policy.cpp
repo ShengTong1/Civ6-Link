@@ -246,6 +246,48 @@ static int test_meta_matches_pure() {
     return 0;
 }
 
+/* A pure IPv6 adapter must resolve as a valid pinned NIC (IPv6 companion only)
+ * and configure an IPv6 socket with IPV6_UNICAST_IF, while an IPv4 configure
+ * request against it fails loudly instead of silently succeeding. */
+static int test_ipv6_only_resolution() {
+    std::string guid = loopback_guid();
+    if (guid.empty()) {
+        printf("  (skip) no loopback adapter\n");
+        return 0;
+    }
+    /* Loopback has ::1; ask for IPv6 only by pinning an explicit IPv4 that does
+     * not exist so the resolved NIC keeps only IPv6. */
+    NICPolicy p = MakeNICPolicy("pinned", guid, "", "::1");
+    ResolvedNIC r = ResolvePinnedNIC(p);
+    CHECK(r.valid);
+    CHECK(r.has_ipv6);
+    CHECK(r.if_index6 != 0);
+    printf("  IPv6-only resolved: %s\n", ResolvedNICSummary(r).c_str());
+
+    /* Configure an IPv6 socket on the resolved NIC: must succeed and read back. */
+    SOCKET s6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(s6 != INVALID_SOCKET);
+    std::string err;
+    CHECK(ConfigureManagedSocket(s6, 6, r, err));
+    uint32_t idx = 0;
+    CHECK(ReadBackUnicastIf(s6, 6, idx));
+    CHECK(idx == r.if_index6);
+    closesocket(s6);
+
+    /* A pure IPv6 NIC has no IPv4: configuring an IPv4 socket must fail with a
+     * clear error rather than a silent no-op. */
+    ResolvedNIC v6only = r;
+    v6only.has_ipv4 = false;
+    v6only.if_index4 = 0;
+    SOCKET s4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(s4 != INVALID_SOCKET);
+    std::string err4;
+    CHECK(!ConfigureManagedSocket(s4, 4, v6only, err4));
+    CHECK(!err4.empty());
+    closesocket(s4);
+    return 0;
+}
+
 static int test_config_fields() {
     /* Default: auto/empty (backward compatible). */
     Config c;
@@ -289,6 +331,7 @@ int main() {
     rc |= test_configure_readback();
     rc |= test_send_recv_loopback();
     rc |= test_meta_matches_pure();
+    rc |= test_ipv6_only_resolution();
     WSACleanup();
     if (rc == 0) printf("NIC policy regression checks passed (%d checks)\n", g_checks);
     return rc;

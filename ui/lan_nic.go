@@ -92,6 +92,11 @@ func (a *app) refreshIdleNIC() {
 		time.Since(p.refreshed) >= 5*time.Second {
 		a.refreshNICOptions()
 	}
+	q := &a.nic6
+	if a.idle() && a.usingIPv6() && q.table.Visible() &&
+		time.Since(q.refreshed) >= 5*time.Second {
+		a.refreshIPv6NICOptions()
+	}
 }
 func (a *app) refreshNICOptions() {
 	p := &a.nic

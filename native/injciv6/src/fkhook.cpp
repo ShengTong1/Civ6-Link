@@ -260,6 +260,11 @@ static uint16_t ensure_bound(SOCKET s) {
     return local_port_of(s);
 }
 
+/* Reports whether the adapter has a usable (DAD-ready) IPv4 address. A pure
+ * IPv6 adapter is served by the IPv6 companion only, so its IPv4 game socket
+ * must not be rejected. */
+static bool nic_has_ipv4(const ResolvedNIC &nic) { return nic.valid && nic.has_ipv4 && nic.if_index4 != 0; }
+
 static SOCKET create_companion_v6(uint16_t port, bool allow_any_port) {
     SOCKET s6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
     if (s6 == INVALID_SOCKET) return INVALID_SOCKET;
@@ -441,7 +446,7 @@ static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
         ms->port = port;
         ms->nic_epoch = g_nic_epoch;
         disable_connreset(s);
-        if (g_nic_pinned) {
+        if (g_nic_pinned && nic_has_ipv4(g_resolved_nic)) {
             std::string err;
             if (!ConfigureManagedSocket(s, 4, g_resolved_nic, err)) {
                 LOGE("hook: configure game socket %llu for pinned NIC failed: %s",
@@ -454,6 +459,28 @@ static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
             ms->s6 = create_companion_v6(port, kind == CHAN_GAME && g_role.load() == ICV6_ROLE_CLIENT);
             if (ms->s6 == INVALID_SOCKET)
                 LOGD("hook: IPv6 companion for port %u unavailable (error %d)", port, WSAGetLastError());
+            /* A pinned adapter without IPv4 carries the whole game session on
+             * the IPv6 companion, so the engine must not wait for IPv4 traffic
+             * on the game socket before it opens the session. */
+            if (kind == CHAN_GAME && g_nic_pinned && !nic_has_ipv4(g_resolved_nic) && ms->s6 != INVALID_SOCKET) {
+                SrwExclusive g(&g_reg_lock);
+                ms->chan = g_next_chan++;
+                g_by_sock[s] = ms;
+                g_by_chan[ms->chan] = ms;
+                g_reg_count = (int)g_by_chan.size();
+                sockaddr_storage ss;
+                int sl = sizeof(ss);
+                if (getsockname(ms->s6.load(), (sockaddr *)&ss, &sl) == 0) {
+                    Endpoint local = Endpoint::from_sockaddr((sockaddr *)&ss, sl);
+                    g_engine->open_channel(ms->chan, kind, port, now_ms());
+                    g_engine->set_direct_local(ms->chan, local);
+                    g_engine->enable_direct(ms->chan);
+                    LOGI("hook: IPv6-only pinned session on companion %s (channel %d)", local.str().c_str(), ms->chan);
+                }
+                g_ipc_dirty = true;
+                if (g_wake) SetEvent(g_wake);
+                return ms;
+            }
         }
         SrwExclusive g(&g_reg_lock);
         ms->chan = g_next_chan++;
@@ -678,6 +705,7 @@ static int WINAPI d_bind(SOCKET s, const sockaddr *addr, int addrlen) {
     {
         CsGuard policy(g_cfg_cs);
         const bool wrong_source = g_nic_pinned &&
+            nic_has_ipv4(g_resolved_nic) &&
             (addr->sa_family != AF_INET ||
              (((const sockaddr_in *)addr)->sin_addr.s_addr != INADDR_ANY &&
               ((const sockaddr_in *)addr)->sin_addr.s_addr != g_resolved_nic.ipv4));
@@ -1280,12 +1308,12 @@ static void reload_config(bool is_reload) {
         nic_err = err;
     } else if (!c.cloud && nic_pol.mode == NIC_PINNED) {
         resolved = ResolvePinnedNIC(nic_pol);
-        if (resolved.valid && resolved.has_ipv4) {
+        if (resolved.valid && (resolved.has_ipv4 || resolved.has_ipv6)) {
             nic_pinned = true;
             LOGI("config: NIC pinned -> %s", ResolvedNICSummary(resolved).c_str());
         } else {
             nic_failed = true;
-            nic_err = resolved.valid ? "Native managed channels require IPv4 on the selected adapter" : resolved.error;
+            nic_err = resolved.valid ? "所选网卡没有可用的 IPv4 或 IPv6 地址" : resolved.error;
             LOGE("config: NIC pinned policy failed: %s (managed channels will stop)", nic_err.c_str());
         }
     }

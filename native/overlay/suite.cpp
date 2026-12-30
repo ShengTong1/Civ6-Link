@@ -712,6 +712,58 @@ static void test_ipv6_host_mixed() {
     CHECK_EQ(count_from(L.clients[0], 11, L.vips[3], "V6TOV4"), 1);
 }
 
+/* A host and a client pinned to IPv6-only adapters never open an IPv4 game
+ * socket. The session must still open on the IPv6 companion (enable_direct)
+ * and carry game data end to end. */
+static void test_ipv6_only_direct_session() {
+    printf("[sim] IPv6-only host and client, session carried on the companion\n");
+    SimNet net;
+    SimNode host(&net, "host", nullptr, "2001:db8::1", 1);
+    net.nodes.push_back(&host);
+    host.eng.set_config(host_cfg(true));
+    /* Host opens the game channel on its IPv6 companion only. */
+    host.open(2, CHAN_GAME, 62056);
+    host.eng.set_direct_local(2, ep6("2001:db8::1", 62056));
+    host.eng.enable_direct(2);
+    host.open(1, CHAN_LOBBY_HOST, 62900);
+
+    SimNode client(&net, "client", nullptr, "2001:db8::2", 2);
+    net.nodes.push_back(&client);
+    client.eng.set_config(client_cfg(ep6("2001:db8::1", 62056), true));
+    client.open(11, CHAN_GAME, 62056);
+    client.eng.set_direct_local(11, ep6("2001:db8::2", 62056));
+    client.eng.enable_direct(11);
+
+    /* The client already knows the host; its first game send drives the join. */
+    CHECK(client.game_send(11, vip_ep(kHostVip), bytes("CONNECT")) == SR_HANDLED);
+    net.run(1000);
+    CHECK(client.eng.joined());
+    CHECK(vip_in_net(client.eng.local_vip()));
+    Vip cvip = client.eng.local_vip();
+
+    auto got = host.take(2);
+    bool saw_connect = false;
+    for (auto &in : got)
+        if (std::string(in.data.begin(), in.data.end()) == "CONNECT") saw_connect = true;
+    CHECK(saw_connect);
+
+    /* Host -> client and client -> host game data both arrive. */
+    CHECK(host.game_send(2, vip_ep(cvip), bytes("WELCOME")) == SR_HANDLED);
+    net.run(100);
+    CHECK_EQ(count_from(&client, 11, kHostVip, "WELCOME"), 1);
+    CHECK(client.game_send(11, vip_ep(kHostVip), bytes("PONG")) == SR_HANDLED);
+    net.run(100);
+    CHECK_EQ(count_from(&host, 2, cvip, "PONG"), 1);
+
+    EngineSnapshot hs, cs;
+    host.eng.snapshot(hs, net.now);
+    client.eng.snapshot(cs, net.now);
+    CHECK(hs.game_open);
+    CHECK(cs.game_open);
+    CHECK_EQ((int)hs.peers.size(), 1);
+    CHECK(hs.peers[0].ep.family == 2); /* the real peer endpoint is IPv6 */
+}
+
 // Only simulated peers can send. The virtual endpoints never reach Winsock.
 // Gate each packet on a byte-for-byte delivery between two owned UDP ports.
 struct LocalPort {
@@ -801,7 +853,7 @@ int main() {
     if (WSAStartup(MAKEWORD(2, 2), &w) != 0) return 2;
     const auto cases = {test_proto, test_star_relay_firewalled, test_p2p_upgrade_and_fallback,
         test_rejoin_leave_nat, test_vlan_fanout_multi_host_native, test_probe_full_foreign_native,
-        test_ipv6_host_mixed, test_loopback_eight, test_quick_fallback};
+        test_ipv6_host_mixed, test_ipv6_only_direct_session, test_loopback_eight, test_quick_fallback};
     for (auto run : cases) {
         int start = g_checks, errors = g_fail;
         run();

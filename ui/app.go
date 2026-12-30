@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"civlink/core/netx"
 	"context"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -18,6 +20,7 @@ var (
 
 const (
 	lanTab = iota
+	ipv6Tab
 	cloudTab
 )
 
@@ -35,8 +38,9 @@ type app struct {
 	mw                        *walk.MainWindow
 	tabs                      *walk.TabWidget
 	tabIndex                  int
-	lan, cloud                playControls
+	lan, ipv6, cloud          playControls
 	nic                       lanNICPanel
+	nic6                      ipv6NICPanel
 	settings                  settingsPanel
 	settingsButton, stop      *walk.PushButton
 	detailsRow                *walk.Composite
@@ -77,7 +81,7 @@ func Run(smoke bool) error {
 			bar(heading("CivLink", 19), note("文明 VI 联机助手"), HSpacer{},
 				PushButton{AssignTo: &a.settingsButton, Text: "⚙ 设置", OnClicked: a.toggleSettings}),
 			TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []TabPage{
-				a.playPage(&a.lan, false), a.playPage(&a.cloud, true),
+				a.playPage(&a.lan, lanTab), a.playPage(&a.ipv6, ipv6Tab), a.playPage(&a.cloud, cloudTab),
 			}},
 			a.settingsDrawer(),
 			Composite{AssignTo: &a.detailsRow, Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
@@ -101,6 +105,7 @@ func Run(smoke bool) error {
 	a.tabs.CurrentIndexChanged().Attach(a.tabChanged)
 	a.resetChoice()
 	a.refreshNICOptions()
+	a.refreshIPv6NICOptions()
 	if smoke {
 		return a.smoke()
 	}
@@ -131,10 +136,14 @@ func Run(smoke bool) error {
 	return nil
 }
 
-func (a *app) playPage(p *playControls, cloud bool) TabPage {
+func (a *app) playPage(p *playControls, tab int) TabPage {
+	cloud := tab == cloudTab
+	ipv6 := tab == ipv6Tab
 	title := "局域网联机"
 	if cloud {
 		title = "云中继联机"
+	} else if ipv6 {
+		title = "IPv6 直连"
 	}
 	rows := []Widget{
 		bar(fieldLabel("你的身份"),
@@ -154,6 +163,11 @@ func (a *app) playPage(p *playControls, cloud bool) TabPage {
 				fieldLabel("开房密钥"),
 				LineEdit{AssignTo: &p.admin, StretchFactor: 1, PasswordMode: true, MaxLength: 128, CueBanner: "向服务器管理员索取"},
 			}},
+		)
+	} else if ipv6 {
+		rows = append(rows,
+			a.ipv6NICRow(),
+			Label{AssignTo: &a.nic6.note, Visible: false, TextColor: warning, EllipsisMode: EllipsisEnd},
 		)
 	} else {
 		rows = append(rows,
@@ -182,31 +196,47 @@ func (a *app) playPage(p *playControls, cloud bool) TabPage {
 	return TabPage{Title: title, Background: SolidColorBrush{Color: walk.RGB(248, 250, 252)},
 		Layout: VBox{Margins: Margins{Left: 5, Top: 9, Right: 5, Bottom: 5}}, Children: []Widget{roundedCard(rows...)}}
 }
-func (a *app) lanNICRow() Composite {
+
+// nicRowTable builds the shared three-column adapter table. The LAN and IPv6
+// tabs use the same widths, label column and action slot so switching tabs or
+// host/guest roles never shifts the table horizontally.
+func nicRowTable(caption **walk.Label, table **walk.TableView, model walk.TableModel, onSelect func(), copyBtn **walk.PushButton, copyText string, onCopy func(), addrTitle string) Composite {
 	return bar(
-		Label{AssignTo: &a.nic.caption, Text: "使用网卡", MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}, Alignment: AlignHNearVNear},
+		Label{AssignTo: caption, Text: "使用网卡", MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}, Alignment: AlignHNearVNear},
 		TableView{
-			AssignTo: &a.nic.table, Model: &a.nic.model, MinSize: Size{Width: 368, Height: 124}, MaxSize: Size{Height: 124},
+			AssignTo: table, Model: model, MinSize: Size{Width: 368, Height: 124}, MaxSize: Size{Height: 124},
 			StretchFactor: 1, LastColumnStretched: true, NotSortableByHeaderClick: true,
 			ColumnsSizable: false, ColumnsOrderable: false, AlternatingRowBG: true,
-			OnCurrentIndexChanged: a.chooseNIC,
+			OnCurrentIndexChanged: onSelect,
 			Columns: []TableViewColumn{
 				{Title: "网卡名称", Width: 156},
-				{Title: "IPv4 地址", Width: 116},
+				{Title: addrTitle, Width: 116},
 				{Title: "优先级", Width: 70},
 			},
 		},
 		// Keep the action slot even in guest mode, where the copy button is hidden.
 		Composite{MinSize: Size{Width: 90}, MaxSize: Size{Width: 90}, Alignment: AlignHNearVNear,
 			Layout: HBox{MarginsZero: true}, Children: []Widget{
-				PushButton{AssignTo: &a.nic.copy, Text: "复制地址", MinSize: Size{Width: 90}, OnClicked: a.copyInvite},
+				PushButton{AssignTo: copyBtn, Text: copyText, MinSize: Size{Width: 90}, OnClicked: onCopy},
 			}},
 	)
 }
+
+func (a *app) lanNICRow() Composite {
+	return nicRowTable(&a.nic.caption, &a.nic.table, &a.nic.model, a.chooseNIC, &a.nic.copy, "复制地址", a.copyInvite, "IPv4 地址")
+}
+
+func (a *app) ipv6NICRow() Composite {
+	return nicRowTable(&a.nic6.caption, &a.nic6.table, &a.nic6.model, a.chooseIPv6NIC, &a.nic6.copy, "复制地址", a.copyIPv6Address, "IPv6 地址")
+}
 func (a *app) usingCloud() bool { return a.tabIndex == cloudTab }
+func (a *app) usingIPv6() bool  { return a.tabIndex == ipv6Tab }
 func (a *app) controls() *playControls {
 	if a.usingCloud() {
 		return &a.cloud
+	}
+	if a.usingIPv6() {
+		return &a.ipv6
 	}
 	return &a.lan
 }
@@ -224,7 +254,9 @@ func (a *app) tabChanged() {
 	}
 	a.tabIndex = index
 	a.resetChoice()
-	if !a.usingCloud() {
+	if a.usingIPv6() {
+		a.refreshIPv6NICOptions()
+	} else if !a.usingCloud() {
 		a.refreshNICOptions()
 	}
 }
@@ -237,6 +269,7 @@ func (a *app) resetChoice() {
 	a.message, a.issue = "未开始", nil
 	a.feedback.SetText("")
 	a.lan.code.SetText("")
+	a.ipv6.code.SetText("")
 	a.cloud.code.SetText("")
 	a.cloud.admin.SetText(a.cloudSettings.Admin)
 	a.resetFirewall()
@@ -246,8 +279,10 @@ func (a *app) resetChoice() {
 func (a *app) render() {
 	p := a.controls()
 	host, cloud, idle := a.host(), a.usingCloud(), a.idle()
+	ipv6 := a.usingIPv6()
 	p.role.SetEnabled(idle)
 	a.nic.table.SetEnabled(idle)
+	a.nic6.table.SetEnabled(idle)
 	a.cloud.relay.SetEnabled(idle)
 	a.settings.restoreNIC.SetEnabled(idle && !a.settings.checking)
 	a.settings.restoreNIC.SetVisible(a.nic.loadErr != nil)
@@ -262,6 +297,12 @@ func (a *app) render() {
 		}
 		p.copy.SetVisible(host)
 		p.copy.SetEnabled(host && p.code.Text() != "")
+	} else if ipv6 {
+		a.nic6.copy.SetVisible(host)
+		a.nic6.copy.SetEnabled(host && a.nic6.address != "")
+		p.codeRow.SetVisible(!host)
+		p.codeLabel.SetText("房主 IPv6")
+		p.code.SetCueBanner("IPv6 地址或 [IPv6]:端口，也可粘贴邀请码")
 	} else {
 		a.nic.copy.SetVisible(host)
 		a.nic.copy.SetEnabled(host && a.nic.address != "")
@@ -324,6 +365,23 @@ func (a *app) copyInvite() {
 		return
 	}
 	a.feedback.SetText(message)
+}
+
+// copyIPv6Address copies the host's IPv6 address (with the game port) so a guest
+// can paste it directly. It is the IPv6 tab's "复制地址" action.
+func (a *app) copyIPv6Address() {
+	value := a.nic6.address
+	if value == "" {
+		return
+	}
+	if ap, err := netip.ParseAddr(value); err == nil {
+		value = formatIPv6Endpoint(ap, netx.GamePort)
+	}
+	if err := walk.Clipboard().SetText(value); err != nil {
+		a.feedback.SetText("剪贴板不可用，请重试。")
+		return
+	}
+	a.feedback.SetText("已复制 IPv6 地址。")
 }
 func (a *app) showIssue() {
 	if a.issue != nil {

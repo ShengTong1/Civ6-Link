@@ -74,3 +74,30 @@ func TestCloudStartIgnoresInjectedLANPin(t *testing.T) {
 		t.Fatalf("expected loopback CREATE to reach invite validation using Auto: session=%v err=%v", s != nil, err)
 	}
 }
+
+// The three tabs share one saved NIC pin. Switching LAN -> IPv6 -> cloud -> LAN
+// must keep the pin for the direct tabs and leave cloud on Auto.
+func TestThreeTabNICPolicyIsolation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nic.json")
+	pinned := nicSelection{Mode: "pinned", AdapterID: "{TEST-DUAL}", IPv4: "192.0.2.15", IPv6: "2001:db8::15"}
+	if err := saveNICSelection(path, pinned); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{}
+	for _, tab := range []int{lanTab, ipv6Tab, cloudTab, ipv6Tab, lanTab} {
+		a.tabIndex = tab
+		sel, err := a.requestNIC(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.usingCloud() {
+			if sel != (nicSelection{}) {
+				t.Fatalf("cloud inherited saved NIC: %+v", sel)
+			}
+			continue
+		}
+		if sel != pinned {
+			t.Fatalf("tab %d lost the saved NIC pin: %+v", tab, sel)
+		}
+	}
+}

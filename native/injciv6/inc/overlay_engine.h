@@ -110,6 +110,12 @@ public:
     void set_config(const EngineConfig &cfg);
     EngineConfig config();
     void set_timing(const EngineTiming &t);
+    /* Enables a pinned direct session on a game channel whose IPv6 companion is
+     * already bound; the session no longer waits for the game's IPv4 socket. */
+    void enable_direct(int chan);
+    /* Records the local endpoint of the IPv6 companion that carries the direct
+     * session opened on chan (call before enable_direct). */
+    void set_direct_local(int chan, const Endpoint &local);
 
     void open_channel(int chan, ChanKind kind, uint16_t local_port, uint64_t now);
     void close_channel(int chan, uint64_t now);
@@ -134,6 +140,7 @@ private:
     struct Chan {
         ChanKind kind;
         uint16_t port;
+        Endpoint local_ep; /* IPv6 companion endpoint when a pinned direct session uses this channel */
         std::array<uint64_t, 4> cloud_search_until{};
     };
 
@@ -242,6 +249,7 @@ private:
     void schedule_raw(int chan, const Endpoint &to, const uint8_t *raw4, uint64_t now);
     void fire_delayed(uint64_t now);
     Vip client_present_for(const Endpoint &game_ep);
+    bool host_ep_configured(const Endpoint &game_ep);
     HostCandidate *cand_by_present(Vip v);
     bool p2p_allowed() const;
 
@@ -251,6 +259,8 @@ private:
     EngineTiming t_;
     std::map<int, Chan> chans_;
     int game_chan_ = -1;
+    int direct_chan_ = -1;  /* channel whose IPv6 companion carries the pinned direct game session */
+    Endpoint direct_ep_;    /* that companion's local endpoint (valid while the session is pinned) */
     int lobby_host_chan_ = -1;
     uint16_t game_port_ = 0, lobby_port_ = 0;
     EngineStats stats_;

@@ -77,6 +77,14 @@ $env:GOOS='windows'
 - 注入非文明 VI 进程时 detect_game_kind 判定为其它进程，引擎补丁自动跳过（ICV6_PATCH_NOT_CIV6），不会改写内存。
 - Go 侧新增 `core/inject` 包，测试覆盖默认配置、JSON 往返与字段、非法配置拒绝、配置路径与工具路径解析，全部通过。
 - 桌面 `--smoke` 覆盖直连房主和客机控件、网卡设置入口、云中继角色切换和明文声明。
+- 桌面 `--smoke` 覆盖「局域网 / IPv6 直连 / 云中继」三页切换、IPv6 客机拒绝 IPv4 地址、IPv6 房主与客机使用 `mode=ipv6` 直连配置，以及切回局域网恢复网卡偏好。
+
+## IPv6 直连
+
+- `ui/ipv6_test.go`：IPv6 网卡选择排序与自动选择（跳过纯链路本地网卡）、IPv6 地址/`[addr]:port`/邀请码解析、客机拒绝 IPv4 目标、缺失网卡错误、`mode=ipv6` 直连配置构造（房主/客机、固定网卡策略）与端点格式化。
+- `ui/nic_isolation_windows_test.go`：三页切换时共用网卡固定策略，云中继保持自动。
+- `native/injciv6/tests/nic_policy.cpp`：纯 IPv6 网卡解析为有效固定网卡、IPv6 套接字配置与读回、纯 IPv6 网卡上的 IPv4 配置明确报错。
+- `native/overlay/suite.cpp`：`test_ipv6_only_direct_session` 验证纯 IPv6 房主与客机在无 IPv4 游戏套接字时由 IPv6 配套套接字承载会话并双向收发游戏数据。
 
 未验证（需要真实游戏与管理员权限）：
 
