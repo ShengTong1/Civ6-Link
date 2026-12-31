@@ -57,7 +57,22 @@ func currentUserSID() (string, error) {
 var (
 	procGetNamedPipeClientProcessId = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetNamedPipeClientProcessId")
 	procDisconnectNamedPipe         = windows.NewLazySystemDLL("kernel32.dll").NewProc("DisconnectNamedPipe")
+	procCancelIoEx                  = windows.NewLazySystemDLL("kernel32.dll").NewProc("CancelIoEx")
 )
+
+// cancelIoEx cancels the pending overlapped I/O bound to ov (or every request
+// on pipe when ov is nil) without waiting for completion. The completion is
+// still delivered to the event and GetOverlappedResult in the request owner.
+func cancelIoEx(pipe windows.Handle, ov *windows.Overlapped) error {
+	r, _, e := procCancelIoEx.Call(uintptr(pipe), uintptr(unsafe.Pointer(ov)))
+	if r == 0 {
+		if e == windows.ERROR_NOT_FOUND {
+			return nil
+		}
+		return e
+	}
+	return nil
+}
 
 func getNamedPipeClientProcessID(pipe windows.Handle) (uint32, error) {
 	var pid uint32
@@ -96,48 +111,68 @@ type LocalTransport struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	// ioMu guards ioState; it is never held across a blocking call, so Close
-	// and the accept/read/write paths can always make progress independently.
+	// Pipe handle lifecycle. The pipe is opened for overlapped I/O so every
+	// read, write and connect is posted as an OVERLAPPED request that owns its
+	// own event and buffer. Only one pipe request exists at a time: the single
+	// serve goroutine runs a request, and Close asks it to stop.
 	//
-	// ioState is the single owner of the pipe handle and the I/O event. Both
-	// are created before OpenLocalTransport returns, so Close can never race a
-	// half-created accept thread/handle (the accept goroutine only waits on
-	// them). The pipe is opened for overlapped I/O so every wait is bounded
-	// by the I/O event and cancellable with CancelIoEx while ioMu is held.
-	ioMu    sync.Mutex
-	ioState int
+	// closeMu guards the state transition and the pending request pointer. It
+	// is held only for short bookkeeping and never across a wait: the owner of
+	// the request (the serve goroutine) polls ioStop and cancellation, so the
+	// handle is closed only after the final completion has been collected and
+	// no request can reference it any more.
+	closeMu sync.Mutex
+	closed  bool
 	handle  windows.Handle
-	ioEvent windows.Handle
+	cur     *pipeRequest
+	// ioStop is closed by Close to wake a pending request without touching the
+	// request while another goroutine may still be submitting it.
+	ioStop chan struct{}
+
+	// Service bounds. Idle time between complete frames is unlimited; these
+	// bound only phases where the peer is expected to make progress.
+	connectTimeout time.Duration // wait for the DLL to connect
+	firstTimeout   time.Duration // wait for the Hello header after connect
+	frameTimeout   time.Duration // time to finish a started frame (header or payload)
+	writeTimeout   time.Duration // a single write must complete within this
+	pipePoll       time.Duration // cancellation/stop poll interval
 
 	// sendQ carries frames destined for the DLL; recvQ carries decoded frames
 	// from the DLL to the caller. Both are bounded and cancellable.
 	sendQ chan ICRLFrame
 	recvQ chan ICRLFrame
+	// controlReserve is the share of sendQ kept for control frames.
+	controlReserve int
 
 	mu     sync.Mutex
 	stats  ICRLStats
-	closed bool
 	// done is closed when the accept/serve goroutine exits (handshake failure,
 	// client disconnect or Close) so WaitReady returns promptly.
 	done chan struct{}
+
+	// req is the single request object used by the serve goroutine for the
+	// connect, handshake and write side. req.ov is published while an
+	// operation is pending so Close can cancel it.
+	req *pipeRequest
+	// pipeBuf is reused by every frame read, so I/O buffers never move on the
+	// heap between submission and completion.
+	pipeBuf []byte
 }
 
-// Pipe handle lifecycle.
+// Tuning for the bounded waits. Idle time between frames is not bounded: a
+// player sitting in the lobby or a host with no guests keeps the pipe open.
+// Only phases where the peer owes bytes are bounded (connect, first Hello
+// header, and the completion of a started frame), plus each individual write.
 const (
-	ioOpen     = iota // handle and I/O event are valid
-	ioClosed          // both handles closed; OpenLocalTransport did not return
-	ioShutdown        // terminal; never re-enter this state
-)
+	pipeConnectTimeout = 60 * time.Second
+	pipeFirstTimeout   = 15 * time.Second
+	pipeFrameTimeout   = 15 * time.Second
+	pipeWriteTimeout   = 15 * time.Second
+	pipePollInterval   = 10 * time.Millisecond
 
-// Tuning for the bounded waits. pipePollInterval bounds how long a read/write
-// waits for the client before re-checking cancellation; pipeCancelInterval is
-// the (tighter) poll used for the handshake/connect phase. Either way Close's
-// cancel is picked up within one bounded slice, and pipeIOTimeout is the hard
-// upper bound for a single stalled operation with no Close at all.
-const (
-	pipePollInterval   = 20 * time.Millisecond
-	pipeCancelInterval = time.Millisecond
-	pipeIOTimeout      = 30 * time.Second
+	// defaultControlReserve is the share of the send queue kept for control
+	// frames (Ready/PeerGone/Error/Disconnected).
+	defaultControlReserve = 32
 )
 
 // LocalTransportConfig configures OpenLocalTransport.
@@ -146,8 +181,22 @@ type LocalTransportConfig struct {
 	GamePID uint32
 	// Params carries the generation, nonce and pipe name (from NewSessionParams).
 	Params SessionParams
-	// QueueFrames bounds each direction's data queue (default 256).
+	// QueueFrames bounds the Data frames buffered per direction (default 256).
+	// The send side additionally reserves a small share for control frames.
 	QueueFrames int
+}
+
+// ErrLocalQueueFull is defined in local.go so the bridge compiles on every
+// platform; see its documentation there.
+
+// pipeRequest is one posted overlapped operation. It lives on the heap (it is
+// allocated with new and passed through windows.Overlapped) and the request
+// owner keeps it reachable until GetOverlappedResult has reaped the final
+// completion, so the kernel never writes into a moved or dead structure.
+type pipeRequest struct {
+	ov   windows.Overlapped
+	done windows.Handle // manual-reset event, stored in ov.HEvent
+	_    uint64         // keeps the struct non-movable-sized and stable
 }
 
 // OpenLocalTransport creates the named pipe and starts the accept loop. The
@@ -173,28 +222,33 @@ func OpenLocalTransport(cfg LocalTransportConfig) (*LocalTransport, error) {
 	if err != nil {
 		return nil, err
 	}
-	// FILE_FLAG_OVERLAPPED is mandatory: it lets every read/write on the server
-	// side of the pipe be posted as an OVERLAPPED operation and cancelled with
-	// CancelIoEx, so no goroutine is ever pinned in an uncancellable
-	// synchronous wait. The client (DLL) side keeps using ordinary blocking
-	// handles; that is fine - pipe handles are independently configured.
+	// FILE_FLAG_OVERLAPPED is mandatory: every read/write/connect on the server
+	// side of the pipe is posted as an OVERLAPPED operation with its own event
+	// and cancelled with CancelIoEx, so no goroutine is ever pinned in an
+	// uncancellable synchronous wait. The client (DLL) side keeps using ordinary
+	// blocking handles; pipe handles are independently configured.
 	h, err := windows.CreateNamedPipe(name, localPipeFlags, localPipeMode, 1, 64<<10, 64<<10, 0, sa)
 	if err != nil {
 		return nil, fmt.Errorf("ICRL: create named pipe: %w", err)
 	}
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, fmt.Errorf("ICRL: create pipe I/O event: %w", err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &LocalTransport{
 		params: cfg.Params, gamePID: cfg.GamePID, pipePath: pipePath,
-		handle: h, ioEvent: ev,
-		ctx: ctx, cancel: cancel,
-		sendQ: make(chan ICRLFrame, cfg.QueueFrames),
-		recvQ: make(chan ICRLFrame, cfg.QueueFrames),
-		done:  make(chan struct{}),
+		handle: h,
+		ctx:    ctx, cancel: cancel,
+		ioStop: make(chan struct{}),
+		sendQ:  make(chan ICRLFrame, cfg.QueueFrames+controlQueueSlots(cfg.QueueFrames)),
+		recvQ:  make(chan ICRLFrame, cfg.QueueFrames),
+		done:   make(chan struct{}),
+
+		connectTimeout: pipeConnectTimeout,
+		firstTimeout:   pipeFirstTimeout,
+		frameTimeout:   pipeFrameTimeout,
+		writeTimeout:   pipeWriteTimeout,
+		pipePoll:       pipePollInterval,
+		controlReserve: controlQueueSlots(cfg.QueueFrames),
+
+		pipeBuf: make([]byte, ICRLHeaderSize+ICRLMaxData),
 	}
 	t.stats.Generation = cfg.Params.Generation
 	t.wg.Add(1)
@@ -202,31 +256,58 @@ func OpenLocalTransport(cfg LocalTransportConfig) (*LocalTransport, error) {
 	return t, nil
 }
 
+// controlQueueSlots is the part of the send queue reserved for control frames.
+func controlQueueSlots(data int) int {
+	return min(max(defaultControlReserve, data/8), data)
+}
+
+func isControlFrame(kind byte) bool { return kind != ICRLData }
+
 // PipeName returns the pipe name without the \\.\pipe\ prefix.
 func (t *LocalTransport) PipeName() string { return t.params.Pipe }
 
 // Params returns the session parameters (generation/nonce/pipe/PID).
 func (t *LocalTransport) Params() SessionParams { return t.params }
 
-// Send queues a frame for the DLL. It never blocks: a full queue drops the frame
-// and increments DroppedFrames. Control frames (Ready/PeerGone/Error) are the
-// caller's responsibility to size; the queue is shared but the caller should
-// avoid flooding it.
+// Send queues a frame for the DLL. It never blocks. Control frames
+// (Ready/PeerGone/Error/Disconnected) may use the reserved part of the queue;
+// Data frames are shed once the data share is full and reported as
+// ErrLocalQueueFull with DroppedFrames incremented. Congestion never closes
+// the session; only a closed transport returns ErrClosed.
 func (t *LocalTransport) Send(f ICRLFrame) error {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		return ErrClosed
 	}
+	if isControlFrame(f.Kind) {
+		select {
+		case t.sendQ <- f:
+			t.mu.Unlock()
+			return nil
+		default:
+			t.stats.DroppedFrames++
+			t.stats.DroppedControlFrames++
+			t.mu.Unlock()
+			return ErrLocalQueueFull
+		}
+	}
+	if len(t.sendQ) >= cap(t.sendQ)-t.controlReserve {
+		t.stats.DroppedFrames++
+		t.mu.Unlock()
+		return ErrLocalQueueFull
+	}
 	t.mu.Unlock()
 	select {
 	case t.sendQ <- f:
 		return nil
 	default:
+		// The reserved area is filling up with control frames; shed this data
+		// frame instead of waiting.
 		t.mu.Lock()
 		t.stats.DroppedFrames++
 		t.mu.Unlock()
-		return errors.New("ICRL: send queue full")
+		return ErrLocalQueueFull
 	}
 }
 
@@ -248,8 +329,7 @@ func (t *LocalTransport) Recv(ctx context.Context) (ICRLFrame, error) {
 func (t *LocalTransport) Stats() ICRLStats {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s := t.stats
-	return s
+	return t.stats
 }
 
 // WaitReady blocks until the DLL handshake completes or ctx is done. If the
@@ -283,23 +363,30 @@ func (t *LocalTransport) WaitReady(ctx context.Context) error {
 // it always returns in bounded time. WaitReady and Recv unblock with ErrClosed.
 func (t *LocalTransport) Close() error {
 	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return nil
-	}
 	t.closed = true
 	t.mu.Unlock()
-
-	// Signal cancellation first so the accept/serve and bridge goroutines stop
-	// retrying, then make the pipe unusable: exitPipe aborts every posted
-	// operation and closes the handles, which returns the accept wait and any
-	// pending read/write promptly. The handles are owned from construction, so
-	// there is no window where a freshly created accept wait is missed.
 	t.cancel()
-	t.exitPipe()
+
+	// Ask the pending pipe request to stop. ioStop is closed under closeMu once
+	// no request can be submitted any more, and CancelIoEx is only called on a
+	// request pointer that is published there, so Close never touches an
+	// OVERLAPPED the serve goroutine may still be submitting.
+	t.closeMu.Lock()
+	select {
+	case <-t.ioStop:
+	default:
+		close(t.ioStop)
+	}
+	req := t.cur
+	t.closeMu.Unlock()
+	if req != nil {
+		_ = cancelIoEx(t.handle, req.overlapped())
+	}
+
+	// The serve goroutine reaps the final completion and closes the handle
+	// before returning, so once wg.Wait returns the handle is released.
 	t.wg.Wait()
 
-	// Record the teardown so observers never see a stale "connected" state.
 	t.mu.Lock()
 	if t.stats.Connected {
 		t.stats.Connected = false
@@ -309,40 +396,44 @@ func (t *LocalTransport) Close() error {
 	return nil
 }
 
-// exitPipe aborts outstanding overlapped I/O and closes the pipe. It is
-// idempotent and safe to call concurrently.
-func (t *LocalTransport) exitPipe() {
-	t.ioMu.Lock()
-	if t.ioState == ioOpen {
-		_ = windows.CancelIoEx(t.handle, nil)
-		_ = disconnectNamedPipe(t.handle)
-		t.ioState = ioShutdown
+func (r *pipeRequest) overlapped() *windows.Overlapped { return &r.ov }
+
+// completed is the byte count the kernel recorded in the OVERLAPPED for the
+// last finished operation (InternalHigh holds the transfer length).
+func (r *pipeRequest) completed() uint32 { return uint32(r.ov.InternalHigh) }
+
+// openRequest creates a request with its own manual-reset event bound to the
+// OVERLAPPED structure. Completion of the operation signals the event; the
+// zero-based offset is reset for every reuse.
+func openRequest() (*pipeRequest, error) {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return nil, fmt.Errorf("ICRL: create pipe I/O event: %w", err)
 	}
-	h, ev := t.handle, t.ioEvent
-	t.handle, t.ioEvent = 0, 0
-	t.ioMu.Unlock()
-	if h != 0 {
-		_ = windows.CloseHandle(h)
-	}
-	if ev != 0 {
-		_ = windows.CloseHandle(ev)
-	}
+	r := new(pipeRequest)
+	r.done = ev
+	r.ov.HEvent = ev
+	return r, nil
 }
 
-// closePipeOnError closes the pipe after a fatal accept/reader failure. Close
-// still works afterwards; it just finds the handles already released.
-func (t *LocalTransport) closePipeOnError() {
-	t.ioMu.Lock()
-	if t.ioState != ioOpen {
-		t.ioMu.Unlock()
+func (r *pipeRequest) close() {
+	if r == nil || r.done == 0 {
 		return
 	}
-	t.ioState = ioClosed
-	h, ev := t.handle, t.ioEvent
-	t.handle, t.ioEvent = 0, 0
-	t.ioMu.Unlock()
-	_ = windows.CloseHandle(h)
-	_ = windows.CloseHandle(ev)
+	_ = windows.CloseHandle(r.done)
+	r.done = 0
+	r.ov.HEvent = 0
+}
+
+// reset prepares the request for another operation: offset zero, event reset.
+func (r *pipeRequest) reset() {
+	r.ov.Offset = 0
+	r.ov.OffsetHigh = 0
+	r.ov.Internal = 0
+	r.ov.InternalHigh = 0
+	if r.done != 0 {
+		_ = windows.ResetEvent(r.done)
+	}
 }
 
 func (t *LocalTransport) setError(err error) {
@@ -354,13 +445,32 @@ func (t *LocalTransport) setError(err error) {
 func (t *LocalTransport) run() {
 	defer t.wg.Done()
 	defer close(t.done)
-	// Accept a single client, then serve it until it disconnects or we close.
-	if err := t.accept(); err != nil {
-		// Releasing the pipe is what aborts any pending connect/read/write;
-		// Close is a no-op afterwards. It also makes the handshake-failure and
-		// PID-rejection paths deterministic instead of leaving an idle pipe.
-		t.closePipeOnError()
-		if !errors.Is(err, ErrClosed) {
+	// The pipe handle is owned by this goroutine until it exits. Fatal accept or
+	// handshake failures and normal shutdown both leave the loop and release
+	// the handle here, after the last request has been reaped.
+	defer func() { _ = windows.CloseHandle(t.handle) }()
+	t.req, _ = openRequest()
+	if t.req == nil {
+		t.setError(errors.New("ICRL: create pipe I/O event"))
+		return
+	}
+	defer t.req.close()
+
+	// Accept a single client and validate its PID.
+	err := t.accept()
+	if err == nil {
+		// Verify the client process is the target game before serving.
+		var pid uint32
+		pid, err = getNamedPipeClientProcessID(t.handle)
+		if err == nil && pid != t.gamePID {
+			err = fmt.Errorf("ICRL: pipe client PID %d != game PID %d", pid, t.gamePID)
+		} else if err != nil {
+			err = fmt.Errorf("ICRL: query pipe client PID: %w", err)
+		}
+	}
+	if err != nil {
+		t.disconnect()
+		if t.ctx.Err() == nil && !errors.Is(err, ErrClosed) {
 			t.setError(err)
 		}
 		return
@@ -368,92 +478,173 @@ func (t *LocalTransport) run() {
 	t.serve()
 }
 
-// accept waits for the DLL client to connect and validates its PID.
-// ConnectNamedPipe is posted as an overlapped operation: the server handle is
-// FILE_FLAG_OVERLAPPED, so the wait is bounded by the I/O event (polled so
-// cancellation is noticed promptly) and cancelled by CancelIoEx in exitPipe.
-// No thread handle bookkeeping is involved, so there is no window in which
-// Close could miss a blocking thread.
-func (t *LocalTransport) accept() error {
-	t.ioMu.Lock()
-	if t.ioState != ioOpen {
-		t.ioMu.Unlock()
-		return ErrClosed
-	}
-	h, ev := t.handle, t.ioEvent
-	t.ioMu.Unlock()
-	if t.ctx.Err() != nil {
-		return ErrClosed
-	}
-	ov := new(windows.Overlapped)
-	err := windows.ConnectNamedPipe(h, ov)
-	switch {
-	case err == nil:
-		// The pipe is now connected. ConnectNamedPipe completes synchronously
-		// (returns 0/ERROR_IO_PENDING) in practice, but tolerate a reported
-		// success by collecting the operation normally.
-		if err := t.waitOverlapped(ov, h, ev, pipeCancelInterval); err != nil {
-			return err
-		}
-	case errors.Is(err, windows.ERROR_IO_PENDING):
-		if err := t.waitOverlapped(ov, h, ev, pipeCancelInterval); err != nil {
-			return err
-		}
-	case errors.Is(err, windows.ERROR_PIPE_CONNECTED):
-		// A client connected between CreateNamedPipe and ConnectNamedPipe; the
-		// pipe is usable immediately and no completion is pending.
-	case errors.Is(err, windows.ERROR_NO_DATA):
-		// A previous instance was connected and disconnected before it was
-		// re-instanced; reconnect it and post the wait again.
-		_ = disconnectNamedPipe(h)
-		return t.accept()
-	default:
-		if t.ctx.Err() != nil || errors.Is(err, windows.ERROR_OPERATION_ABORTED) || isPipeGoneError(err) {
-			return ErrClosed
-		}
-		return fmt.Errorf("ICRL: connect named pipe: %w", err)
-	}
-	// Verify the client process is the target game.
-	pid, err := getNamedPipeClientProcessID(h)
-	if err != nil {
-		return fmt.Errorf("ICRL: query pipe client PID: %w", err)
-	}
-	if pid != t.gamePID {
-		return fmt.Errorf("ICRL: pipe client PID %d != game PID %d", pid, t.gamePID)
-	}
-	return nil
+// disconnect asks the kernel to drop the client end; the pending operations on
+// the server handle are already stopped or will be reaped by their owner.
+func (t *LocalTransport) disconnect() {
+	_ = disconnectNamedPipe(t.handle)
 }
 
-// waitOverlapped collects a posted overlapped operation on the pipe. It polls
-// the I/O event every pollEvery (so cancellation is noticed promptly) and gives
-// up after pipeIOTimeout. CancelIoEx from exitPipe makes GetOverlappedResult
-// fail with ERROR_OPERATION_ABORTED, which maps to ErrClosed.
-func (t *LocalTransport) waitOverlapped(ov *windows.Overlapped, h, ev windows.Handle, pollEvery time.Duration) error {
-	deadline := time.Now().Add(pipeIOTimeout)
-	var n uint32
+// accept waits for the DLL client to connect. ConnectNamedPipe is posted as an
+// overlapped request bound to the transport's request object; the connect is
+// bounded by connectTimeout and stops promptly on Close no matter whether it
+// was posted yet, because the wait polls the stop channel.
+func (t *LocalTransport) accept() error {
 	for {
-		err := windows.GetOverlappedResult(h, ov, &n, false)
+		req := t.req
+		req.reset()
+		t.publish(req)
+		err := windows.ConnectNamedPipe(t.handle, req.overlapped())
 		if err == nil {
+			// Completed synchronously; nothing is pending.
+			t.unpublish()
 			return nil
 		}
 		switch {
-		case errors.Is(err, windows.ERROR_OPERATION_ABORTED), errors.Is(err, windows.ERROR_HANDLE_EOF):
-			return ErrClosed
-		case errors.Is(err, windows.ERROR_IO_INCOMPLETE):
+		case errors.Is(err, windows.ERROR_IO_PENDING):
+			err = t.wait(req, t.connectTimeout)
+			t.unpublish()
+			if err != nil {
+				return t.stopError(err)
+			}
+			var n uint32
+			if err = windows.GetOverlappedResult(t.handle, req.overlapped(), &n, false); err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+				return t.stopError(err)
+			}
+			return nil
+		case errors.Is(err, windows.ERROR_PIPE_CONNECTED):
+			// A client connected between CreateNamedPipe and ConnectNamedPipe;
+			// the pipe is usable immediately and no completion is pending.
+			t.unpublish()
+			return nil
+		case errors.Is(err, windows.ERROR_NO_DATA):
+			// A previous instance was connected and disconnected before it was
+			// re-instanced; disconnect it and post the wait again.
+			t.unpublish()
+			_ = disconnectNamedPipe(t.handle)
+			continue
 		default:
+			t.unpublish()
+			return t.stopError(err)
+		}
+	}
+}
+
+// publish records the request that is about to be submitted so Close can
+// cancel it if it is already pending.
+func (t *LocalTransport) publish(req *pipeRequest) {
+	t.closeMu.Lock()
+	t.cur = req
+	t.closeMu.Unlock()
+}
+
+func (t *LocalTransport) unpublish() {
+	t.closeMu.Lock()
+	t.cur = nil
+	t.closeMu.Unlock()
+}
+
+// published returns the request Close may cancel right now, if any.
+func (t *LocalTransport) published() *pipeRequest {
+	t.closeMu.Lock()
+	defer t.closeMu.Unlock()
+	return t.cur
+}
+
+// wait polls the request's event until it is signaled, the stop channel is
+// closed, or timeout elapses (timeout <= 0 waits without a deadline). It
+// returns nil when the operation completed, ErrClosed when stopped, or an
+// error for a timeout/I/O failure. It never returns while the operation may
+// still write to the request's OVERLAPPED or buffer: on timeout or stop it
+// cancels the request through its own OVERLAPPED and reaps the final
+// completion with GetOverlappedResult(..., true) before returning.
+func (t *LocalTransport) wait(req *pipeRequest, timeout time.Duration) error {
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	poll := int(max(t.pipePoll, time.Millisecond) / time.Millisecond)
+	for {
+		ms := poll
+		if !deadline.IsZero() {
+			left := time.Until(deadline)
+			if left <= 0 {
+				return t.reap(req, errRequestTimeout{})
+			}
+			ms = min(poll, int(max(left/time.Millisecond, 1)))
+		}
+		ev, _ := windows.WaitForSingleObject(req.done, uint32(ms))
+		if ev == windows.WAIT_OBJECT_0 {
+			var n uint32
+			err := windows.GetOverlappedResult(t.handle, req.overlapped(), &n, false)
+			if err != nil && errors.Is(err, windows.ERROR_IO_INCOMPLETE) {
+				// The event was signaled but the completion has not been
+				// finalized yet; keep polling.
+				continue
+			}
 			return err
 		}
-		if t.ctx.Err() != nil || time.Now().After(deadline) {
+		select {
+		case <-t.ioStop:
+			return t.reap(req, ErrClosed)
+		case <-t.ctx.Done():
+			return t.reap(req, ErrClosed)
+		default:
+		}
+	}
+}
+
+// errRequestTimeout reports that a bounded phase expired without progress.
+type errRequestTimeout struct{}
+
+func (errRequestTimeout) Error() string { return "ICRL: pipe request timed out" }
+
+// reap ends a request that is being abandoned: it cancels the pending
+// operation through the request's own OVERLAPPED, then blocks until the
+// kernel delivers the final completion so the request and its buffer are no
+// longer referenced. When the operation had in fact completed the real result
+// wins over the abandonment cause.
+func (t *LocalTransport) reap(req *pipeRequest, cause error) error {
+	_ = cancelIoEx(t.handle, req.overlapped())
+	var n uint32
+	err := windows.GetOverlappedResult(t.handle, req.overlapped(), &n, true)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
+		// A real I/O error (peer gone) is more informative than the cause,
+		// but a stop request still reports ErrClosed.
+		if errors.Is(cause, ErrClosed) {
 			return ErrClosed
 		}
-		_, _ = windows.WaitForSingleObject(ev, uint32(pollEvery/time.Millisecond))
+		return err
 	}
+	return cause
+}
+
+// stopError maps an I/O error to the transport's terminal error: ErrClosed
+// when Close was requested or the pipe is gone, a timeout error for a bounded
+// phase, or the raw error.
+func (t *LocalTransport) stopError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if t.ctx.Err() != nil {
+		return ErrClosed
+	}
+	var timeout errRequestTimeout
+	if errors.As(err, &timeout) {
+		return err
+	}
+	if errors.Is(err, windows.ERROR_OPERATION_ABORTED) || errors.Is(err, windows.ERROR_HANDLE_EOF) || isPipeGoneError(err) {
+		return ErrClosed
+	}
+	return err
 }
 
 // serve performs the handshake and then pumps frames both ways.
 func (t *LocalTransport) serve() {
-	// Read the Hello frame first.
-	hello, err := t.readFrame()
+	// The first frame must be a Hello within firstTimeout of connecting.
+	hello, err := t.readFrame(t.req, t.pipeBuf, t.firstTimeout)
 	if err != nil {
 		t.setError(err)
 		return
@@ -480,12 +671,36 @@ func (t *LocalTransport) serve() {
 	t.stats.Connected = true
 	t.mu.Unlock()
 
-	// Start the writer and reader loops.
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); defer t.cancel(); t.writeLoop() }()
-	go func() { defer wg.Done(); defer t.cancel(); t.readLoop() }()
-	wg.Wait()
+	// The reader runs on its own goroutine because a read waits for the client
+	// to send; the writer runs here. Each direction owns its request object
+	// (event + OVERLAPPED) and its own buffer, so the two directions never
+	// share kernel-visible memory. Whichever stops first ends the session: a
+	// frame timeout, a broken pipe, or Close (which cancels the context and
+	// stops every pending request through its own OVERLAPPED).
+	readReq, err := openRequest()
+	if err != nil {
+		t.setError(err)
+		t.cancel()
+		return
+	}
+	defer readReq.close()
+	readBuf := make([]byte, ICRLHeaderSize+ICRLMaxData)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		t.readLoop(readReq, readBuf)
+		// A terminal read (framing error, timeout or peer gone) closes the
+		// session; cancel so the writer stops too. Close may already have
+		// stopped this read through the shared stop channel.
+		t.cancel()
+		_ = cancelIoEx(t.handle, readReq.overlapped())
+	}()
+	t.writeLoop()
+	t.cancel()
+	if req := t.published(); req != nil {
+		_ = cancelIoEx(t.handle, req.overlapped())
+	}
+	<-readDone
 
 	t.mu.Lock()
 	t.stats.Connected = false
@@ -499,47 +714,64 @@ func (t *LocalTransport) countInvalid() {
 	t.mu.Unlock()
 }
 
-// pipeIO runs fn as an overlapped operation on the pipe and waits for it in
-// bounded, cancellable slices (see waitOverlapped). The completion count is
-// stored in *bytes. It never touches the handle without ioMu, and never holds
-// ioMu while waiting, so Close can always abort the operation.
-func (t *LocalTransport) pipeIO(fn func(st *windows.Overlapped) error, bytes *uint32) error {
-	t.ioMu.Lock()
-	if t.ioState != ioOpen {
-		t.ioMu.Unlock()
-		return ErrClosed
+// readExact reads exactly len(buf) bytes. When timeout is zero the first byte
+// is awaited without a bound (a session may idle indefinitely between
+// frames); as soon as any byte arrives, the rest of the buffer must complete
+// within frameTimeout. A non-zero timeout bounds the fill of the whole buffer
+// from the start (the first Hello). Either way the request owner reaps the
+// final completion before returning, so no buffer is ever left in the kernel.
+func (t *LocalTransport) readExact(req *pipeRequest, buf []byte, timeout time.Duration) error {
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
 	}
-	h, ev := t.handle, t.ioEvent
-	t.ioMu.Unlock()
-	if t.ctx.Err() != nil {
-		return ErrClosed
-	}
-	ov := new(windows.Overlapped)
-	err := fn(ov)
-	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
-		if errors.Is(err, windows.ERROR_OPERATION_ABORTED) || isPipeGoneError(err) {
+	off := 0
+	for off < len(buf) {
+		req.reset()
+		t.publish(req)
+		// The completion count is only known after GetOverlappedResult; the
+		// helper variable passed at submission time is not updated for a
+		// pending operation, so read it back from the OVERLAPPED instead.
+		var submitted uint32
+		err := windows.ReadFile(t.handle, buf[off:], &submitted, req.overlapped())
+		if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
+			t.unpublish()
+			return t.stopError(err)
+		}
+		waitErr := t.wait(req, remainUntil(deadline))
+		t.unpublish()
+		if waitErr != nil {
+			return t.stopError(waitErr)
+		}
+		n := req.completed()
+		if n == 0 {
+			// GetOverlappedResult succeeded but nothing was transferred: the
+			// pipe was closed by the peer.
 			return ErrClosed
 		}
-		return err
-	}
-	if err := t.waitOverlapped(ov, h, ev, pipePollInterval); err != nil {
-		return err
-	}
-	var n uint32
-	if err := windows.GetOverlappedResult(h, ov, &n, false); err != nil {
-		if errors.Is(err, windows.ERROR_OPERATION_ABORTED) || isPipeGoneError(err) {
-			return ErrClosed
+		off += int(n)
+		if off < len(buf) && deadline.IsZero() {
+			// A frame has started; it must be finished within frameTimeout.
+			deadline = time.Now().Add(t.frameTimeout)
 		}
-		return err
 	}
-	*bytes = n
 	return nil
 }
 
-// readFrame reads one full ICRL frame synchronously from the pipe.
-func (t *LocalTransport) readFrame() (ICRLFrame, error) {
-	hdr := make([]byte, ICRLHeaderSize)
-	if err := t.readFull(hdr); err != nil {
+// remainUntil returns the time left until deadline, or 0 for no deadline.
+func remainUntil(deadline time.Time) time.Duration {
+	if deadline.IsZero() {
+		return 0
+	}
+	return time.Until(deadline)
+}
+
+// readFrame reads one full ICRL frame from the pipe. timeout bounds the time
+// from the first byte expected until the frame (header and payload) is
+// complete; 0 waits indefinitely for a frame to start (normal idle time).
+func (t *LocalTransport) readFrame(req *pipeRequest, buf []byte, timeout time.Duration) (ICRLFrame, error) {
+	hdr := buf[:ICRLHeaderSize]
+	if err := t.readExact(req, hdr, timeout); err != nil {
 		return ICRLFrame{}, err
 	}
 	f, err := DecodeICRLHeader(hdr)
@@ -547,45 +779,33 @@ func (t *LocalTransport) readFrame() (ICRLFrame, error) {
 		return ICRLFrame{}, err
 	}
 	if len(f.Payload) > 0 {
-		if err := t.readFull(f.Payload); err != nil {
+		if err := t.readExact(req, f.Payload, t.frameTimeout); err != nil {
 			return ICRLFrame{}, err
 		}
 	}
 	return f, nil
 }
 
-// readFull reads exactly len(buf) bytes as a sequence of overlapped reads. The
-// pipe is FILE_FLAG_OVERLAPPED, so ReadFile would be invalid without an
-// OVERLAPPED structure; every wait is bounded by the I/O event and aborted by
-// Close via CancelIoEx, so a stalled client can never pin the reader forever.
-func (t *LocalTransport) readFull(buf []byte) error {
+// writeFull writes buf completely. Every submitted chunk must complete within
+// writeTimeout, otherwise the write is cancelled and the session ends: a pipe
+// writer blocked because the DLL stopped reading is a terminal condition.
+func (t *LocalTransport) writeFull(req *pipeRequest, buf []byte) error {
 	off := 0
 	for off < len(buf) {
-		var n uint32
-		err := t.pipeIO(func(ov *windows.Overlapped) error {
-			return windows.ReadFile(t.handle, buf[off:], &n, ov)
-		}, &n)
-		if err != nil {
-			return err
+		req.reset()
+		t.publish(req)
+		var submitted uint32
+		err := windows.WriteFile(t.handle, buf[off:], &submitted, req.overlapped())
+		if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
+			t.unpublish()
+			return t.stopError(err)
 		}
-		if n == 0 {
-			return ErrClosed
+		waitErr := t.wait(req, t.writeTimeout)
+		t.unpublish()
+		if waitErr != nil {
+			return t.stopError(waitErr)
 		}
-		off += int(n)
-	}
-	return nil
-}
-
-func (t *LocalTransport) writeFull(buf []byte) error {
-	off := 0
-	for off < len(buf) {
-		var n uint32
-		err := t.pipeIO(func(ov *windows.Overlapped) error {
-			return windows.WriteFile(t.handle, buf[off:], &n, ov)
-		}, &n)
-		if err != nil {
-			return err
-		}
+		n := req.completed()
 		if n == 0 {
 			return errors.New("ICRL: pipe write returned 0")
 		}
@@ -594,21 +814,22 @@ func (t *LocalTransport) writeFull(buf []byte) error {
 	return nil
 }
 
-func (t *LocalTransport) readLoop() {
+func (t *LocalTransport) readLoop(req *pipeRequest, buf []byte) {
 	for {
 		select {
 		case <-t.ctx.Done():
 			return
 		default:
 		}
-		f, err := t.readFrame()
+		f, err := t.readFrame(req, buf, 0)
 		if err != nil {
-			if !errors.Is(err, ErrICRLWire) && !errors.Is(err, ErrICRLVersion) {
-				// Pipe closed or I/O error: stop.
-				return
+			if t.ctx.Err() == nil {
+				if errors.Is(err, ErrICRLWire) || errors.Is(err, ErrICRLVersion) {
+					t.countInvalid()
+				} else {
+					t.setError(err)
+				}
 			}
-			t.countInvalid()
-			// A framing error means the stream is desynchronised; close.
 			return
 		}
 		t.mu.Lock()
@@ -634,7 +855,10 @@ func (t *LocalTransport) writeLoop() {
 			if err != nil {
 				continue
 			}
-			if err := t.writeFull(raw); err != nil {
+			if err := t.writeFull(t.req, raw); err != nil {
+				if t.ctx.Err() == nil {
+					t.setError(err)
+				}
 				return
 			}
 			t.mu.Lock()
