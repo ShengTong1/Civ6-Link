@@ -1,7 +1,6 @@
 package relay
 
 import (
-	"bytes"
 	"civlink/core/icv6frame"
 	"civlink/core/netx"
 	"context"
@@ -15,6 +14,10 @@ import (
 )
 
 var ErrClosed = errors.New("CVLR v2: client closed")
+
+// handshakeBudget bounds a CREATE/JOIN/RESUME when the caller's context has
+// no deadline: candidates are retried in rounds within this budget.
+const handshakeBudget = 10 * time.Second
 
 type ClientConfig struct {
 	Endpoint                  string
@@ -73,6 +76,16 @@ type attempt struct {
 	started           time.Time
 	request, response Credential
 	body              []byte
+	// candidates are the other UDP sockets opened for the remaining resolved
+	// addresses while the handshake is still unconfirmed. Rotation moves the
+	// active socket to the next candidate without closing the others, so a
+	// slow but reachable address is retried until the overall deadline. Once
+	// a valid cookie or a verified answer arrives the other candidates are
+	// closed and the confirmed socket/endpoint is kept for the whole request.
+	candidates []*clientSocket
+	// confirmed is set once a response authenticates on the active socket;
+	// from then on the request must come from that same source endpoint.
+	confirmed bool
 }
 
 type Client struct {
@@ -223,7 +236,7 @@ func (c *Client) establish(ctx context.Context, kind Kind, identity Session, cre
 		if kind == Resume {
 			be.PutUint32(body[40:], identity.PeerID)
 		}
-		a = &attempt{kind, id, identity, credential, s, time.Now(), derive(credential, "request/client"), derive(credential, "request/server"), body}
+		a = &attempt{kind: kind, id: id, identity: identity, credential: credential, socket: s, started: time.Now(), request: derive(credential, "request/client"), response: derive(credential, "request/server"), body: body}
 		c.pending = a
 	}
 	state, err := a.exchange(ctx)
@@ -267,50 +280,98 @@ func (c *Client) establish(ctx context.Context, kind Kind, identity Session, cre
 	return state, nil
 }
 
-// Rotate only before a verified cookie. After that the server can commit a
-// request bound to this source endpoint, so retries must keep the socket.
-func (a *attempt) rotate(ctx context.Context) bool {
-	old := a.socket
-	if len(old.remaining) == 0 || !bytes.Equal(a.body[len(a.body)-TagSize:], make([]byte, TagSize)) {
+// closeCandidates closes every socket the attempt opened apart from the one
+// kept as a.socket. After a confirmed response the confirmed socket is the
+// only one left; on failure everything is closed.
+func (a *attempt) closeCandidates() {
+	for _, s := range a.candidates {
+		if s != nil && s != a.socket {
+			s.Close()
+		}
+	}
+	a.candidates = nil
+}
+
+// openCandidates opens one UDP socket per remaining resolved address (with
+// the same port, public filter and pinned NIC as the active socket) so all of
+// them can be tried while no response has been verified yet.
+func (a *attempt) openCandidates(ctx context.Context) {
+	sock := a.socket
+	for len(sock.remaining) > 0 {
+		target := sock.remaining[0]
+		sock.remaining = sock.remaining[1:]
+		next, err := openSocketForTargets(ctx, []netip.Addr{target}, sock.remote.Port(), sock.requirePublic, sock.nic)
+		if err != nil {
+			continue
+		}
+		next.remaining = nil
+		a.candidates = append(a.candidates, next)
+	}
+	// Keep the original socket's remaining list empty: candidates are owned by
+	// the attempt now.
+	sock.remaining = nil
+}
+
+// rotate moves the active socket to the next candidate that has not been
+// tried since the last full round. It refuses after a response authenticated:
+// by then the server has bound the request to this source endpoint and the
+// request must keep using it. It returns false when no other candidate is
+// available; the caller should then wait for the current socket or the
+// overall deadline.
+func (a *attempt) rotate() bool {
+	if a.confirmed {
 		return false
 	}
-	next, err := openSocketForTargets(ctx, old.remaining, old.remote.Port(), old.requirePublic, old.nic)
-	old.remaining = nil
-	if err != nil {
+	if len(a.candidates) == 0 {
 		return false
 	}
-	old.Close()
+	next := a.candidates[0]
+	a.candidates = append(a.candidates[1:], a.socket)
 	a.socket = next
 	return true
 }
 
 func (a *attempt) exchange(ctx context.Context) (Session, error) {
 	buf := make([]byte, 65536)
+	// Try every resolved address; a slow or unreachable one does not discard
+	// the others. Each candidate gets a 250 ms listening slice per round and
+	// the rounds repeat until the caller's context deadline (or a bounded
+	// overall budget when the caller gave none).
+	a.openCandidates(ctx)
+	defer a.closeCandidates()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(handshakeBudget)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return Session{}, err
 		}
-		deadline := time.Now().Add(250 * time.Millisecond)
-		if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
-			deadline = end
+		if !time.Now().Before(deadline) {
+			return Session{}, context.DeadlineExceeded
+		}
+		slice := time.Now().Add(250 * time.Millisecond)
+		if deadline.Before(slice) {
+			slice = deadline
 		}
 		raw, _ := Encode(Packet{Kind: a.kind, Channel: ControlChannel, Seq: 1, Payload: a.body}, a.request)
-		_ = a.socket.SetDeadline(deadline)
+		_ = a.socket.SetDeadline(slice)
 		if _, err := a.socket.write(raw); err != nil {
-			if a.rotate(ctx) {
+			if a.rotate() {
 				continue
 			}
 			return Session{}, err
 		}
-		challenge := false
-		for !challenge {
+		challenge, rotate := false, false
+		for !challenge && !rotate {
 			n, from, err := a.socket.read(buf)
 			if err != nil {
 				if e, ok := err.(net.Error); ok && e.Timeout() {
-					a.rotate(ctx)
+					rotate = true
 					break
 				}
-				if a.rotate(ctx) {
+				if a.rotate() {
+					rotate = true
 					break
 				}
 				return Session{}, err
@@ -326,6 +387,10 @@ func (a *attempt) exchange(ctx context.Context) (Session, error) {
 			if p.Kind == Error && p.DstPeer == 0 && len(p.Payload) >= 17 {
 				code := ErrorCode(p.Payload[16])
 				if code == CodeCookie && authenticated && len(p.Payload) == 17+TagSize {
+					// The cookie challenge is bound to this source endpoint
+					// and the request ID; keep this socket from now on.
+					a.confirmed = true
+					a.closeCandidates()
 					copy(a.body[len(a.body)-TagSize:], p.Payload[17:])
 					challenge = true
 					continue
@@ -341,12 +406,20 @@ func (a *attempt) exchange(ctx context.Context) (Session, error) {
 			if err != nil || p.DstPeer != state.PeerID || !a.matches(state) {
 				return Session{}, ErrWire
 			}
+			a.confirmed = true
+			a.closeCandidates()
 			_ = a.socket.SetDeadline(time.Time{})
 			return state, nil
 		}
+		if rotate && !a.rotate() {
+			// rotate already cycles to the next candidate; when it refuses
+			// (no candidates or confirmed), fall through to the loop head
+			// which re-checks the overall deadline and retries the same
+			// socket. A single-candidate handshake therefore behaves as a
+			// plain 250 ms poll loop until the deadline.
+		}
 	}
 }
-
 func advisoryError(code ErrorCode) bool {
 	return code == CodeUnauthorized || code == CodeRoomMissing || code == CodeExpired || code == CodeVersion
 }

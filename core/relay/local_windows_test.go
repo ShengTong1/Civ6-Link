@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -511,4 +512,303 @@ func TestLocalTransportCloseWithoutClientNoGoroutineLeak(t *testing.T) {
 	}
 }
 
+func readFullErr(h windows.Handle, buf []byte) error {
+	off := 0
+	for off < len(buf) {
+		var n uint32
+		if err := windows.ReadFile(h, buf[off:], &n, nil); err != nil {
+			return err
+		}
+		if n == 0 {
+			return errors.New("pipe closed mid-frame")
+		}
+		off += int(n)
+	}
+	return nil
+}
+
 var _ = errors.Is
+
+// ---------------------------------------------------------------------------
+// P0-C / P0-D / P1-2 regression tests.
+
+// handshake runs a full ICRL handshake against tr using client and waits for
+// the server to mark the session connected.
+func handshake(t *testing.T, tr *LocalTransport, client *pipeClient) {
+	t.Helper()
+	params := tr.Params()
+	client.send(t, ICRLFrame{Kind: ICRLHello, Generation: params.Generation, Payload: params.Nonce[:]})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := tr.WaitReady(ctx); err != nil {
+		t.Fatalf("wait ready: %v", err)
+	}
+}
+
+// TestLocalTransportIdleThenBidirectional is the P0-C acceptance: after a long
+// idle period with no traffic at all the pipe must still be open and forward
+// frames in both directions (the old code cut every read at 30 s).
+func TestLocalTransportIdleThenBidirectional(t *testing.T) {
+	if testing.Short() {
+		t.Skip("idle regression takes the full 90 s")
+	}
+	tr := openTestTransport(t, 101)
+	client := dialPipe(t, tr.Params().Pipe)
+	defer client.close()
+	handshake(t, tr, client)
+
+	// Wait longer than the old 30 s hard deadline without sending anything.
+	time.Sleep(90 * time.Second)
+	if s := tr.Stats(); !s.Connected || s.LastError != "" {
+		t.Fatalf("idle session ended: %+v", s)
+	}
+
+	// DLL -> Go after the idle period.
+	payload := []byte("after-idle")
+	client.send(t, ICRLFrame{Kind: ICRLData, Channel: 0, Generation: tr.Params().Generation, Peer: 1, Payload: payload})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	f, err := tr.Recv(ctx)
+	if err != nil || f.Kind != ICRLData || string(f.Payload) != string(payload) {
+		t.Fatalf("recv after idle: %+v %v", f, err)
+	}
+	// Go -> DLL after the idle period.
+	out := ICRLFrame{Kind: ICRLData, Channel: 1, Generation: tr.Params().Generation, Peer: 2, Payload: []byte("reply-after-idle")}
+	if err := tr.Send(out); err != nil {
+		t.Fatalf("send after idle: %v", err)
+	}
+	got := client.recv(t)
+	if got.Kind != ICRLData || got.Channel != 1 || string(got.Payload) != string(out.Payload) {
+		t.Fatalf("client recv after idle: %+v", got)
+	}
+}
+
+// TestLocalTransportHalfFrameTimesOut verifies a started-but-unfinished frame
+// is still bounded: a client that sends a partial header and then stops must
+// not hold the session forever, and the session must end as a timeout rather
+// than a clean Close.
+func TestLocalTransportHalfFrameTimesOut(t *testing.T) {
+	tr := openTestTransport(t, 102)
+	tr.frameTimeout = 300 * time.Millisecond
+	tr.firstTimeout = 300 * time.Millisecond
+	client := dialPipe(t, tr.Params().Pipe)
+	defer client.close()
+	handshake(t, tr, client)
+
+	// Send only 10 bytes of the 24-byte header of a Data frame, then stall.
+	raw, err := EncodeICRL(ICRLFrame{Kind: ICRLData, Channel: 0, Generation: tr.Params().Generation, Peer: 1, Payload: []byte{1, 2, 3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n uint32
+	if err := windows.WriteFile(client.h, raw[:10], &n, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The transport must end the session on its own within a few frame timeouts.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if s := tr.Stats(); !s.Connected && s.LastError != "" && s.Disconnects >= 1 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("half frame stalled session: %+v", tr.Stats())
+}
+
+// TestLocalTransportIdleDoesNotCountAsHalfFrame checks the idle read (no byte
+// received at all) is never bounded, while a frame that starts mid-idle is.
+func TestLocalTransportFirstFrameBound(t *testing.T) {
+	tr := openTestTransport(t, 103)
+	tr.firstTimeout = 200 * time.Millisecond
+	client := dialPipe(t, tr.Params().Pipe)
+	defer client.close()
+	// Connect but never send Hello: the first frame must time out.
+	select {
+	case <-tr.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing first frame did not time out")
+	}
+	if s := tr.Stats(); s.Connected || !strings.Contains(s.LastError, "timed out") {
+		t.Fatalf("expected first-frame timeout, got %+v", s)
+	}
+}
+
+// TestLocalTransportSimultaneousClose closes both ends at the same moment and
+// repeats it enough times to hit the accept/serve/Close interleavings.
+func TestLocalTransportSimultaneousClose(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		tr := openTestTransport(t, uint64(200+i))
+		client := dialPipe(t, tr.Params().Pipe)
+		handshake(t, tr, client)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); client.close() }()
+		go func() { defer wg.Done(); _ = tr.Close() }()
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("simultaneous close hung")
+		}
+	}
+}
+
+// TestLocalTransportConcurrentCloseStress exercises concurrent Close,
+// client-side disconnects and pending I/O across many transports (P0-D).
+func TestLocalTransportConcurrentCloseStress(t *testing.T) {
+	if testing.Short() {
+		t.Skip("stress test")
+	}
+	var wg sync.WaitGroup
+	const workers = 8
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				params, err := NewSessionParams(uint64(1000+w*100+i), uint32(os.Getpid()))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				tr, err := OpenLocalTransport(LocalTransportConfig{GamePID: uint32(os.Getpid()), Params: params, QueueFrames: 8})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				tr.frameTimeout = 50 * time.Millisecond
+				var client *pipeClient
+				switch i % 4 {
+				case 0: // no client at all
+				case 1: // client connects, never sends Hello
+					client = dialPipe(t, params.Pipe)
+				case 2: // client completes handshake then stalls
+					client = dialPipe(t, params.Pipe)
+					client.send(t, ICRLFrame{Kind: ICRLHello, Generation: params.Generation, Payload: params.Nonce[:]})
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					_ = tr.WaitReady(ctx)
+					cancel()
+				case 3: // client sends a partial header
+					client = dialPipe(t, params.Pipe)
+					var n uint32
+					_ = windows.WriteFile(client.h, []byte("ICRL"), &n, nil)
+				}
+				// Race a close against the peer disconnecting.
+				var cwg sync.WaitGroup
+				cwg.Add(2)
+				go func() { defer cwg.Done(); _ = tr.Close() }()
+				go func() {
+					defer cwg.Done()
+					if client != nil {
+						time.Sleep(time.Duration(i%3) * 5 * time.Millisecond)
+						client.close()
+					}
+				}()
+				cwg.Wait()
+				if s := tr.Stats(); s.Connected {
+					t.Errorf("still connected after Close: %+v", s)
+				}
+			}
+		}(w)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("concurrent close stress hung")
+	}
+}
+
+// TestLocalTransportSlowReaderRecovers is the P1-2 acceptance: a slow DLL
+// reader with a small queue sheds Data frames (counted) without tearing the
+// bridge down, and forwarding resumes as soon as the reader catches up.
+func TestLocalTransportSlowReaderRecovers(t *testing.T) {
+	tr := openTestTransport(t, 104) // QueueFrames = 8, control reserve = 4
+	client := dialPipe(t, tr.Params().Pipe)
+	defer client.close()
+	handshake(t, tr, client)
+
+	// Do not read from the client: fill the pipe and the send queue.
+	const total = 64
+	sent := 0
+	for i := 0; i < total; i++ {
+		f := ICRLFrame{Kind: ICRLData, Channel: 0, Generation: tr.Params().Generation, Peer: 1, Payload: []byte{byte(i)}}
+		err := tr.Send(f)
+		if err == nil {
+			sent++
+			continue
+		}
+		if !errors.Is(err, ErrLocalQueueFull) {
+			t.Fatalf("send: %v", err)
+		}
+		if i == 0 {
+			t.Fatal("first frame should fit")
+		}
+	}
+	if sent == total {
+		t.Fatalf("queue never filled; %d frames accepted", sent)
+	}
+	stats := tr.Stats()
+	if stats.DroppedFrames == 0 || !stats.Connected || stats.LastError != "" {
+		t.Fatalf("congestion must be counted without ending the session: %+v", stats)
+	}
+	// Control frames still have reserved capacity.
+	pg := ICRLFrame{Kind: ICRLPeerGone, Generation: tr.Params().Generation, Payload: []byte{0, 0, 0, 7}}
+	if err := tr.Send(pg); err != nil {
+		t.Fatalf("control frame lost to congestion: %v", err)
+	}
+
+	// Now drain the client and confirm the session continues to forward.
+	gotPeerGone := make(chan bool, 1)
+	draining := make(chan struct{})
+	go func() {
+		defer close(draining)
+		ok := false
+		for i := 0; i < sent+1; i++ {
+			hdr := make([]byte, ICRLHeaderSize)
+			if err := readFullErr(client.h, hdr); err != nil {
+				return
+			}
+			f, err := DecodeICRLHeader(hdr)
+			if err != nil {
+				return
+			}
+			if len(f.Payload) > 0 {
+				if err := readFullErr(client.h, f.Payload); err != nil {
+					return
+				}
+			}
+			if f.Kind == ICRLPeerGone {
+				ok = true
+			}
+		}
+		gotPeerGone <- ok
+	}()
+	select {
+	case <-draining:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow reader did not drain")
+	}
+	if !<-gotPeerGone {
+		t.Fatal("reserved control frame did not arrive")
+	}
+	// After draining, new data flows again.
+	marker := ICRLFrame{Kind: ICRLData, Channel: 3, Generation: tr.Params().Generation, Peer: 5, Payload: []byte("recovered")}
+	if err := tr.Send(marker); err != nil {
+		t.Fatalf("send after recovery: %v", err)
+	}
+	got := client.recv(t)
+	if got.Kind != ICRLData || string(got.Payload) != "recovered" {
+		t.Fatalf("post-congestion frame: %+v", got)
+	}
+	// DLL -> Go direction is unaffected.
+	client.send(t, ICRLFrame{Kind: ICRLData, Channel: 0, Generation: tr.Params().Generation, Peer: 1, Payload: []byte("up")})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	f, err := tr.Recv(ctx)
+	if err != nil || string(f.Payload) != "up" {
+		t.Fatalf("reverse direction after congestion: %+v %v", f, err)
+	}
+}

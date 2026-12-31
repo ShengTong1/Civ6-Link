@@ -38,6 +38,8 @@ HMAC 覆盖头和完整 payload。单个 UDP 数据报最多 1232 字节。未�
 
 `requestID` 是发起方生成的 16 字节随机标识。CREATE、JOIN、RESUME 请求的 srcPeer 和 dstPeer 都为零，发起方使用 seq=1。首次请求的 16 字节 cookie 置零，收到经过鉴权的 `ERROR(Cookie)` 后用同一 requestID 填入 cookie 再发送。服务端用独立随机密钥把 cookie 绑定到来源 UDP 地址、请求类型、除 cookie 之外的请求体和 15 秒时间段，接受当前及上一时间段。挑战过程本身使用无状态 cookie。完成操作才写入幂等缓存，成功结果保留 60 秒并校验请求凭据、来源和成员世代。CREATE、JOIN、RESUME 的重试复用来源 UDP 地址。普通关联控制使用出站序号，ROTATE 重试保留 requestID 并使用新的出站序号。
 
+地址解析返回多个 A/AAAA 记录时，客户端为每个候选地址各开一个 UDP socket，在收到有效 cookie 或经鉴权的响应前按 250 ms 一段轮流探测各候选（慢而可达的地址不会因一次超时被永久丢弃），在调用方期限或总预算内循环。首个候选确认后（cookie 挑战或成功响应）关闭其余候选并固定使用该源端点、该 requestID 和该 socket；此后重试只走这一端点。因此多 A 记录只解决"连上哪个服务器"，不保证同一房间分布在多台服务器上：房间状态与缓存只在单个 `civlink-relay` 进程内，独立部署的多 A 服务器不共享房间，Join/Resume 可能先在后端收到 `RoomMissing`。部署多 A 时需保持房间粘性（同一房间由同一进程服务）。
+
 | 类型 | 值 | payload（字段按顺序） |
 | --- | --- | --- |
 | CREATE | 1 | requestID(16), cookie(16) |

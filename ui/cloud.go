@@ -108,6 +108,10 @@ func (s *playSession) prepareBridge(parent context.Context, game inject.Game) (i
 	if err != nil {
 		return cfg, err
 	}
+	// QueueFrames bounds the buffered Data frames per direction; the transport
+	// reserves a share of the DLL-bound queue for control frames. A full
+	// queue sheds Data frames and counts them in DroppedFrames instead of
+	// ending the bridge, so a briefly slow game reader recovers on its own.
 	transport, err := relay.OpenLocalTransport(relay.LocalTransportConfig{GamePID: game.PID, Params: params, QueueFrames: 256})
 	if err != nil {
 		return cfg, err

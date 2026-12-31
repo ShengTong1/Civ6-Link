@@ -64,6 +64,12 @@ var (
 	ErrICRLWire = errors.New("ICRL: malformed frame")
 	// ErrICRLVersion reports an unsupported protocol version.
 	ErrICRLVersion = errors.New("ICRL: unsupported version")
+	// ErrLocalQueueFull reports that a Data frame was shed because the DLL side
+	// is not draining its pipe fast enough. The session stays open and resumes
+	// once the reader catches up; it is a congestion signal, not a terminal
+	// error. Control frames have reserved capacity and are only shed when that
+	// share is full too.
+	ErrLocalQueueFull = errors.New("ICRL: send queue full")
 )
 
 // EncodeICRL serialises a frame using the fixed 24-byte network-order header.
@@ -225,9 +231,12 @@ type ICRLStats struct {
 	SentFrames    uint64
 	RecvFrames    uint64
 	DroppedFrames uint64 // overflow / queue full
-	InvalidFrames uint64 // bad magic/version/kind/channel/length/reserved
-	Disconnects   uint64
-	LastError     string
+	// DroppedControlFrames counts control frames that could not be queued
+	// even from the reserved share (already included in DroppedFrames).
+	DroppedControlFrames uint64
+	InvalidFrames        uint64 // bad magic/version/kind/channel/length/reserved
+	Disconnects          uint64
+	LastError            string
 }
 
 // Bridge wires an ICRL LocalTransport to a relay.Client. It translates DLL Data
@@ -311,6 +320,9 @@ func (b *Bridge) pumpToRelay(ctx context.Context) error {
 }
 
 // pumpToDLL reads datagrams from the relay and writes Data frames to the DLL.
+// A full send queue is congestion, not a terminal condition: the datagram is
+// shed (already counted in DroppedFrames by Send) and the pump keeps running so
+// the bridge recovers as soon as the DLL drains the pipe again.
 func (b *Bridge) pumpToDLL(ctx context.Context) error {
 	for {
 		d, err := b.client.RecvICV6(ctx)
@@ -320,12 +332,18 @@ func (b *Bridge) pumpToDLL(ctx context.Context) error {
 		f := ICRLFrame{Kind: ICRLData, Channel: d.Channel, Generation: b.transport.Params().Generation, Peer: d.SrcPeer}
 		f.Payload = d.Payload
 		if err := b.transport.Send(f); err != nil {
+			if errors.Is(err, ErrLocalQueueFull) {
+				continue
+			}
 			return err
 		}
 	}
 }
 
 // pumpPeerGone forwards relay PeerGone events to the DLL as ICRLPeerGone frames.
+// Control frames have reserved send-queue capacity; a full queue here is still
+// congestion (the event is shed and counted) rather than a reason to tear down
+// a healthy session.
 func (b *Bridge) pumpPeerGone(ctx context.Context) error {
 	gone := b.client.PeerGone()
 	for {
@@ -339,6 +357,9 @@ func (b *Bridge) pumpPeerGone(ctx context.Context) error {
 			f.Payload = make([]byte, 4)
 			binary.BigEndian.PutUint32(f.Payload, peer)
 			if err := b.transport.Send(f); err != nil {
+				if errors.Is(err, ErrLocalQueueFull) {
+					continue
+				}
 				return err
 			}
 		}
