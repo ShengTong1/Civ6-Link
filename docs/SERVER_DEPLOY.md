@@ -47,6 +47,54 @@
 | 客户端无法连接 | 核对公网地址、UDP 端口、云安全组及主机防火墙。 |
 | 房间不存在、凭据无效或邀请过期 | 核对客户端的凭据和邀请，按需重新开房或轮换邀请。 |
 
+## 只读管理接口（默认关闭）
+
+`civlink-relay` 可选地启动一个**只读** HTTP 管理接口，用于查看房间、人数、在线成员与到期时间。它**默认关闭**：不传 `--admin-listen` 时不会新增任何监听，行为与之前完全一致。
+
+- 仅 `GET`。`GET /v1/health`、`GET /v1/stats`、`GET /v1/rooms`、`GET /v1/rooms/{room_id}`；其他方法一律 `405`（`Allow: GET`）。没有 POST/PUT/DELETE，不会修改房间状态。
+- **只监听回环**：`--admin-listen` 只接受 `127.0.0.1:端口` 或 `[::1]:端口`；`0.0.0.0`、`::`、私网或公网地址会在启动时直接失败。
+- **绝不返回凭据/密钥/原始地址**。`room_id` 默认遮蔽为前 8 位十六进制加 `…`；只有本机请求加 `?full=1` 才返回完整 id（例：`curl 'http://127.0.0.1:34801/v1/rooms?full=1'`）。不提供 RTT/丢包（服务端不持有这些统计），如实给出 `online`、`last_seen_age_s`、`generation`、`idle_deadline_at`、`expires_at` 等。
+- 每次 `/v1/*` 访问写一行结构化审计日志（`remote`、`path`、`status`、`duration_ms`），不记查询参数与响应体。
+
+> **安全警告**：**禁止**把 `--admin-listen` 绑到非回环地址；**不要**为管理端口放行防火墙或云安全组（`ufw allow 34801`、`firewall-cmd --add-port=34801/tcp` 都不要做）。管理接口**没有线上鉴权**，信任只来自「回环 + SSH」。**不要**复用开房凭据 `CIVLINK_CLOUD_ADMIN` 做管理鉴权。
+
+启用方式：用 systemd drop-in 追加参数（不改发行包 unit，等价于默认仍关闭）。
+
+```ini
+# /etc/systemd/system/civlink-relay.service.d/admin.conf
+[Service]
+ExecStart=
+ExecStart=/usr/local/lib/civlink-relay/civlink-relay --relay-bind 0.0.0.0:34800 --admin-listen 127.0.0.1:34801
+```
+
+```sh
+sudo mkdir -p /etc/systemd/system/civlink-relay.service.d
+sudoedit /etc/systemd/system/civlink-relay.service.d/admin.conf   # 粘贴上面的内容
+sudo systemctl daemon-reload
+sudo systemctl restart civlink-relay.service
+sudo ss -ltnp 'sport = :34801'   # 应只见 127.0.0.1:34801，绝无 0.0.0.0
+```
+
+本机访问与远程运维（经 SSH 隧道，不新增公网端口）：
+
+```sh
+curl -s http://127.0.0.1:34801/v1/health
+curl -s http://127.0.0.1:34801/v1/stats
+curl -s http://127.0.0.1:34801/v1/rooms
+sudo /usr/local/lib/civlink-relay/civlink-relay rooms              # 本机只读子命令
+
+# 在运维机上开隧道后访问（等价于在服务器本机 curl）：
+ssh -N -L 34801:127.0.0.1:34801 <user>@<服务器地址>
+curl -s http://127.0.0.1:34801/v1/rooms
+civlink-relay rooms --addr 127.0.0.1:34801 --json
+```
+
+回滚：删除 drop-in 后 `sudo systemctl daemon-reload && sudo systemctl restart civlink-relay.service`，管理端口消失，UDP 34800 不受影响。`relay-install.sh --upgrade` 只替换 unit 与二进制，**保留**已放置的 drop-in。
+
+> **部署注意**：现场部署可能把凭据文件命名为 `/etc/civlink-relay/relay.env`，而仓库 unit 使用 `/etc/civlink-relay/cloud.env`。改用 drop-in 时不要顺带改动 `EnvironmentFile`；沿用机器上已有的路径，否则升级/重启后服务可能因找不到凭据文件而无法启动。
+
+管理子命令 `civlink-relay rooms [--addr 127.0.0.1:34801] [--json] [--watch]` 在管理接口未开启时打印提示并以退出码 `2` 退出；它只读且不输出凭据。
+
 ## 本地构建归档
 
 在仓库根目录使用 PowerShell、Go 和支持 mtree 的 bsdtar（Windows 自带的 `tar.exe` 可用）。
