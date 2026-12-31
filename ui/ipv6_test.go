@@ -58,6 +58,153 @@ func TestIPv6StableBeforeTemporary(t *testing.T) {
 	}
 }
 
+// DHCP on a low-priority (larger metric) adapter still beats SLAAC on the
+// default-route adapter; explicit per-address picks are resolved afterwards.
+func TestIPv6DHCPBeatsLinkAcrossAdapters(t *testing.T) {
+	link := v6addr("2001:db8::1")
+	link.PrefixOrig, link.SuffixOrig = netx.PrefixOriginRouterAdvertisement, netx.SuffixOriginLinkLayer
+	link.ValidFor, link.PreferredFor = ^uint32(0), ^uint32(0)
+	dhcp := v6addr("2001:db8::2")
+	dhcp.PrefixOrig, dhcp.SuffixOrig = netx.PrefixOriginDhcp, netx.SuffixOriginDhcp
+	dhcp.ValidFor, dhcp.PreferredFor = 86400, 86400
+	adapters := []netx.SessionAdapter{
+		v6Adapter("LINK", "以太网", 1, 12, link),
+		v6Adapter("DHCP", "以太网 2", 50, 13, dhcp),
+	}
+	options, auto := ipv6AdapterChoices(adapters)
+	if len(options) != 2 {
+		t.Fatalf("expected 2 adapters, got %d", len(options))
+	}
+	if options[0].ID != "DHCP" || auto.ID != "DHCP" || auto.ip != dhcp.Addr {
+		t.Fatalf("DHCP adapter must sort/pick first: %v auto=%v", options[0].ID, auto)
+	}
+	// Each adapter's own PrimaryAddr still prefers its DHCP/SLAAC address.
+	got, ok := adapters[0].PrimaryAddr(6)
+	if !ok || got != link.Addr {
+		t.Fatalf("LINK adapter primary = %v, %v", got, ok)
+	}
+}
+
+// Temporary (Random) global addresses must be shown with a lifetime hint, and
+// a ULA address must not be chosen automatically over a temporary global one.
+func TestIPv6TemporaryHintAndULA(t *testing.T) {
+	random := v6addr("2408::1")
+	random.Temporary = true
+	random.SuffixOrig = netx.SuffixOriginRandom
+	random.PrefixOrig = netx.PrefixOriginRouterAdvertisement
+	random.ValidFor, random.PreferredFor = 3600, 3600
+	ula := v6addr("fd00::1")
+	ula.PrefixOrig, ula.SuffixOrig = netx.PrefixOriginRouterAdvertisement, netx.SuffixOriginLinkLayer
+	ula.ValidFor, ula.PreferredFor = ^uint32(0), ^uint32(0)
+	options, auto := ipv6AdapterChoices([]netx.SessionAdapter{
+		v6Adapter("A", "A", 1, 12, ula, random),
+	})
+	if len(options) != 1 || auto.ID != "A" {
+		t.Fatalf("unexpected options/auto: %+v", options)
+	}
+	if auto.ip == ula.Addr {
+		t.Fatalf("ULA must not beat temporary global as default")
+	}
+	hint := auto.hint()
+	if !strings.Contains(hint, "临时") || !strings.Contains(hint, "剩余寿命") {
+		t.Fatalf("temporary hint missing: %q", hint)
+	}
+	// The ULA address stays explicitly selectable even though it is not the default.
+	explicit := selectIPv6Address("A", "fd00::1")
+	if explicit.IPv6 != "fd00::1" || explicit.AdapterID != "A" {
+		t.Fatalf("explicit selection = %+v", explicit)
+	}
+	list := ipv6ExplicitAddresses(v6Adapter("A", "A", 1, 12, ula, random))
+	if len(list) != 2 {
+		t.Fatalf("explicit list = %+v", list)
+	}
+	if list[0].Addr != random.Addr {
+		t.Fatalf("explicit list must put temporary before ULA, got %v", list[0].Addr)
+	}
+	if label := ipv6ExplicitLabel(list[1]); !strings.Contains(label, "唯一本地") {
+		t.Fatalf("ULA label missing hint: %q", label)
+	}
+	if label := ipv6ExplicitLabel(list[0]); !strings.Contains(label, "临时") {
+		t.Fatalf("temporary label missing hint: %q", label)
+	}
+}
+
+// SkipAsSource and short-lifetime stable addresses are not offered as automatic
+// picks, but remain explicitly selectable with a hint.
+func TestIPv6UnstableAddressesExplicitOnly(t *testing.T) {
+	skipped := v6addr("2408::1")
+	skipped.PrefixOrig, skipped.SuffixOrig = netx.PrefixOriginDhcp, netx.SuffixOriginDhcp
+	skipped.ValidFor, skipped.PreferredFor = ^uint32(0), ^uint32(0)
+	skipped.SkipAsSource = true
+	short := v6addr("2408::2")
+	short.PrefixOrig, short.SuffixOrig = netx.PrefixOriginDhcp, netx.SuffixOriginDhcp
+	short.ValidFor, short.PreferredFor = 1200, 1200
+	good := v6addr("2408::3")
+	good.PrefixOrig, good.SuffixOrig = netx.PrefixOriginDhcp, netx.SuffixOriginDhcp
+	good.ValidFor, good.PreferredFor = 2*86400, 2*86400
+	_, auto := ipv6AdapterChoices([]netx.SessionAdapter{v6Adapter("A", "A", 1, 12, skipped, short, good)})
+	if auto.ip != good.Addr {
+		t.Fatalf("auto should pick the healthy DHCP address, got %v", auto.ip)
+	}
+	if auto.hint() != "" {
+		t.Fatalf("healthy address should have no hint, got %q", auto.hint())
+	}
+	// 只有 SkipAsSource 与短命地址时：自动不推荐（无可用 IPv6），显式选择仍可并带提示。
+	_, auto = ipv6AdapterChoices([]netx.SessionAdapter{v6Adapter("A", "A", 1, 12, skipped, short)})
+	if auto.ip.IsValid() {
+		t.Fatalf("adapter with only degraded addresses must not be auto-recommended, got %v", auto.ip)
+	}
+}
+
+// A short lifetime, SkipAsSource, or deprecated PreferredLifetime address is
+// not the automatic pick when a healthy one exists on the same adapter.
+func TestIPv6AutoSkipsDegraded(t *testing.T) {
+	healthy := v6addr("2001:db8::10")
+	healthy.PrefixOrig, healthy.SuffixOrig = netx.PrefixOriginRouterAdvertisement, netx.SuffixOriginLinkLayer
+	healthy.ValidFor, healthy.PreferredFor = ^uint32(0), ^uint32(0)
+	deprecated := v6addr("2001:db8::11")
+	deprecated.PrefixOrig, deprecated.SuffixOrig = netx.PrefixOriginRouterAdvertisement, netx.SuffixOriginLinkLayer
+	deprecated.ValidFor, deprecated.PreferredFor = 86400, 0
+	skip := v6addr("2001:db8::12")
+	skip.PrefixOrig, skip.SuffixOrig = netx.PrefixOriginDhcp, netx.SuffixOriginDhcp
+	skip.ValidFor, skip.PreferredFor = 3*86400, 3*86400
+	skip.SkipAsSource = true
+	a := netx.SessionAdapter{ID: "A", Name: "A", Up: true, IfIndex6: 12, Metric6: 1,
+		Addrs: []netx.SessionAddr{deprecated, skip, healthy}}
+	_, auto := ipv6AdapterChoices([]netx.SessionAdapter{a})
+	if auto.ip != healthy.Addr {
+		t.Fatalf("auto = %v, want %v", auto.ip, healthy.Addr)
+	}
+}
+
+// Explicit selection: a saved pinned selection with an IPv6 address resolves
+// to exactly that address (including a Link source on a card that also has DHCP).
+func TestIPv6ExplicitSelectionResolves(t *testing.T) {
+	link := v6addr("2001:db8::1")
+	link.PrefixOrig, link.SuffixOrig = netx.PrefixOriginRouterAdvertisement, netx.SuffixOriginLinkLayer
+	dhcp := v6addr("2001:db8::2")
+	dhcp.PrefixOrig, dhcp.SuffixOrig = netx.PrefixOriginDhcp, netx.SuffixOriginDhcp
+	// Explicit choice is carried in the saved selection (adapter + address).
+	sel := selectIPv6Address("A", "2001:db8::1")
+	if sel.Mode != netx.NICModePinned || sel.AdapterID != "A" || sel.IPv6 != "2001:db8::1" || sel.IPv4 != "" {
+		t.Fatalf("explicit selection = %+v", sel)
+	}
+	// The adapter's own automatic pick for the same card is DHCP.
+	a := netx.SessionAdapter{ID: "A", Name: "A", Up: true, IfIndex6: 12, Metric6: 1,
+		Addrs: []netx.SessionAddr{link, dhcp}}
+	if got, ok := a.PrimaryAddr(6); !ok || got != dhcp.Addr {
+		t.Fatalf("automatic pick = %v, %v; want %v", got, ok, dhcp.Addr)
+	}
+	// Explicit addresses list every global address with the recommended order first.
+	list := ipv6ExplicitAddresses(a)
+	if len(list) != 2 || list[0].Addr != dhcp.Addr || list[1].Addr != link.Addr {
+		t.Fatalf("explicit list = %+v", list)
+	}
+	if got := ipv6ExplicitLabel(list[1]); got != "2001:db8::1" {
+		t.Fatalf("stable explicit label = %q", got)
+	}
+}
+
 func TestIPv6AdapterChoicesEmpty(t *testing.T) {
 	options, auto := ipv6AdapterChoices([]netx.SessionAdapter{
 		v6Adapter("V4ONLY", "仅IPv4", 1, 60, v4addr("192.168.1.9")),

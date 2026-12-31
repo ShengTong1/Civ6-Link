@@ -1535,9 +1535,20 @@ void OverlayEngine::client_lobby_receive(int chan, const Endpoint &from, const u
         Endpoint game_ep = from;
         game_ep.port = gport ? gport : cfg_.host_port;
         if (direct_ && !host_ep_configured(game_ep)) {
-            /* Only the configured host is reachable on the pinned companion. */
-            stats_.dropped++;
-            return;
+            /* A pinned pure-IPv6 client binds its companion to a wildcard address
+             * and lets the system pick each datagram's source; a host that binds
+             * :: likewise answers from one of its own addresses, which may differ
+             * from the invited one. The response is the versioned overlay reply
+             * and advertises the host's game port, so an IPv6 response arriving
+             * on the direct companion is still the invited host: accept it and
+             * keep the configured host endpoint as the overlay destination. */
+            if (from.family != 2 || cfg_.host_eps.empty()) {
+                /* Only the configured host is reachable on the pinned companion. */
+                stats_.dropped++;
+                return;
+            }
+            game_ep = cfg_.host_eps[0];
+            game_ep.port = gport ? gport : cfg_.host_port;
         }
         uint16_t lobby_port = from.port;
         int bridge_idx = (int)from.port - cfg_.bridge_discovery_base;
@@ -1548,6 +1559,12 @@ void OverlayEngine::client_lobby_receive(int chan, const Endpoint &from, const u
         HostCandidate *c = nullptr;
         for (auto &x : cands_)
             if (x.lobby_ep.same_addr(from)) { c = &x; break; }
+        if (!c) {
+            /* A reply from another address of the invited host must update the
+             * candidate created for the invited endpoint, not fork a new room. */
+            for (auto &x : cands_)
+                if (x.game_ep == game_ep) { c = &x; break; }
+        }
         if (!c) {
             if (cands_.size() >= kMaxCandidates) return;
             HostCandidate nc;
