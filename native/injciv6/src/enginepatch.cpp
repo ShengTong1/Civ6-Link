@@ -119,6 +119,25 @@ static void drain_relay_inflight(uint64_t timeout_ms, bool double_check) {
 }
 #endif
 
+/* Number of ResolveBroadcastTarget detour calls that have not returned yet. */
+long engine_relay_bcast_inflight() {
+#if defined(_M_X64) || defined(__x86_64__)
+    return g_relay_inflight.load(std::memory_order_acquire);
+#else
+    return 0;
+#endif
+}
+
+/* True when no broadcast-patch detour call is running and the engine holds no
+ * hook state that would have to survive a refused unload. */
+bool engine_patch_shutdown_complete() {
+#if defined(_M_X64) || defined(__x86_64__)
+    return engine_relay_bcast_inflight() == 0 && !g_relay.hook_created && !g_relay.applied && !g_relay.mh_self_init;
+#else
+    return true;
+#endif
+}
+
 const PatchDef *engine_patch_defs(size_t *count) {
     if (count) *count = kPatchCount;
     return kPatches;
@@ -342,6 +361,13 @@ static uint32_t apply_relay_bcast_patch_locked(bool enable) {
         g_relay_hook_active.store(false, std::memory_order_release);
         MH_STATUS st = MH_DisableHook((LPVOID)g_relay.target);
         drain_relay_inflight(1000, false);
+        if (engine_relay_bcast_inflight() > 0) {
+            /* Calls are still inside the detour: keep the hook applied so the
+             * state stays consistent with what those calls will return to. */
+            LOGE("patch: '%s' still has %ld calls in flight; revert deferred", kRelayBcastPatch.name,
+                 engine_relay_bcast_inflight());
+            return ICV6_PATCH_ERROR;
+        }
         g_relay.applied = false;
         if (st == MH_OK || st == MH_ERROR_DISABLED) {
             LOGI("patch: '%s' reverted", kRelayBcastPatch.name);
@@ -413,8 +439,18 @@ uint32_t engine_patch_shutdown() {
 #if defined(_M_X64) || defined(__x86_64__)
     if (g_relay.hook_created) {
         g_relay_hook_active.store(false, std::memory_order_release);
-        MH_DisableHook((LPVOID)g_relay.target);
+        MH_STATUS st = MH_DisableHook((LPVOID)g_relay.target);
+        if (st != MH_OK && st != MH_ERROR_DISABLED && st != MH_ERROR_NOT_CREATED)
+            LOGE("patch: '%s' disable failed: %s", kRelayBcastPatch.name, MH_StatusToString(st));
         drain_relay_inflight(2000, true);
+        if (engine_relay_bcast_inflight() > 0) {
+            /* Never remove the hook or clear the function pointers while a
+             * call is still running inside the detour: retain them and let the
+             * caller refuse the unload. */
+            LOGE("patch: '%s' retained, %ld calls still in flight", kRelayBcastPatch.name,
+                 engine_relay_bcast_inflight());
+            return status | ICV6_PATCH_ERROR;
+        }
         MH_RemoveHook((LPVOID)g_relay.target);
         g_relay.hook_created = false;
         g_relay.applied = false;

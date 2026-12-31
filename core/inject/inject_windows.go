@@ -561,9 +561,18 @@ func Inject(ctx context.Context, tool Tool, pid uint32) (string, error) {
 	defer tick.Stop()
 	for {
 		s, err := reader.Read(pid)
+		// A normal cloud/direct start waits in DllInit with no error text until
+		// the relay answers Ready (or the game opens its sockets). Only a
+		// terminal state or a failure flag makes Inject fail; a still-waiting
+		// INIT keeps polling until the deadline.
 		if err == nil && s.DllState != ipc.DllInit {
 			_, err = HookStatus(s, pid)
 			return out, err
+		}
+		if err == nil && s.DllState == ipc.DllInit && s.LastError != "" && s.Has(ipc.FlagConfigError|ipc.FlagResolveFailed) {
+			// The DLL published a terminal configuration error while still in
+			// INIT (e.g. Winsock hook install failed): fail fast with its text.
+			return out, errors.New(s.LastError)
 		}
 		select {
 		case <-ctx.Done():
@@ -581,6 +590,12 @@ func HookStatus(s *ipc.Snapshot, pid uint32) (bool, error) {
 		return false, errors.New("游戏组件版本、进程或更新时间不匹配，请重启游戏")
 	}
 	if !s.Has(ipc.FlagHooksActive) || s.Has(ipc.FlagConfigError|ipc.FlagResolveFailed) || s.NICStatus == ipc.NICStatusFailed || s.DllState < ipc.DllReady || s.DllState > ipc.DllClientActive {
+		// A still-waiting cloud relay stays in DllInit with no error text: this
+		// is a normal wait, not a failure, so the UI keeps showing the waiting
+		// message instead of locking into an error.
+		if s.DllState == ipc.DllInit && s.LastError == "" && !s.Has(ipc.FlagConfigError|ipc.FlagResolveFailed) {
+			return false, nil
+		}
 		if s.LastError != "" {
 			return false, errors.New(s.LastError)
 		}

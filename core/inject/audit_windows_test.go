@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,6 +55,19 @@ func TestFamilyAndHookStages(t *testing.T) {
 	s.LastUpdate = time.Now().Add(-time.Minute)
 	if _, err := HookStatus(s, 123); err == nil {
 		t.Fatal("stale")
+	}
+	// A fresh INIT with no error is a normal wait (e.g. cloud relay not Ready
+	// yet), not a failure.
+	wait := &ipc.Snapshot{PID: 123, DllVersion: 4<<8 | 2, LastUpdate: time.Now(), DllState: ipc.DllInit,
+		Flags: ipc.FlagHooksActive}
+	if ready, err := HookStatus(wait, 123); ready || err != nil {
+		t.Fatal("INIT without error must be a wait, not a failure", ready, err)
+	}
+	// INIT with a terminal config error is a failure carrying its text.
+	wait.Flags |= ipc.FlagConfigError
+	wait.LastError = "Winsock Hook 安装失败，请查看日志"
+	if _, err := HookStatus(wait, 123); err == nil || !strings.Contains(err.Error(), "Winsock Hook") {
+		t.Fatal("INIT with config error must fail with its text", err)
 	}
 }
 
