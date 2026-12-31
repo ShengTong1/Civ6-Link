@@ -53,6 +53,10 @@ func ListSessionAdapters() ([]SessionAdapter, error) {
 				DADOK:      usableDADState(u.DadState),
 				PrefixOrig: int(u.PrefixOrigin),
 				SuffixOrig: int(u.SuffixOrigin),
+				// Windows 的 SkipAsSource 位于地址项 Flags；手动指定时 IP_ADAPTER_UNICAST_ADDRESS 会带该位。
+				SkipAsSource: u.Flags&IPv6FlagSkipAsSource != 0,
+				ValidFor:     u.ValidLifetime,
+				PreferredFor: u.PreferredLifetime,
 			}
 			if ap.Is6() {
 				addr.Temporary = u.SuffixOrigin == ipSuffixOriginRandom

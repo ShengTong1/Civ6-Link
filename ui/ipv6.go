@@ -36,6 +36,23 @@ func (n ipv6Adapter) temporary() bool {
 	return false
 }
 
+// ipv6ClassOf 返回所选地址的分类（来源/范围/寿命）。地址不在快照中时退化为仅按
+// 字面量（链路本地/ULA/临时标记）判断。
+func (n ipv6Adapter) classOf(ip netip.Addr) netx.IPv6AddrClass {
+	for _, addr := range n.Addrs {
+		if addr.Addr.Unmap().WithZone("") == ip.Unmap().WithZone("") {
+			return netx.ClassifyIPv6(addr)
+		}
+	}
+	return netx.ClassifyIPv6(netx.SessionAddr{Addr: ip, LinkLocal: isLinkLocal(ip), DADOK: true})
+}
+
+// tier 作为跨网卡排序的第一关键字：线路来源类别（DHCP > 静态 > SLAAC > 临时 > ULA），
+// 与 netx 的 IPv6Line* 同序；临时地址排在 ULA 之前（只有临时全球地址时也兜底展示）。
+func (n ipv6Adapter) tier() int { return n.classOf(n.ip).Range }
+
+func (n ipv6Adapter) hint() string { return netx.IPv6ClassHint(n.ip, n.classOf(n.ip)) }
+
 func (n ipv6Adapter) cells() [3]string {
 	metric := "未知"
 	if n.hasMetric() {
@@ -86,6 +103,10 @@ func ipv6AdapterChoices(adapters []netx.SessionAdapter) (options []ipv6Adapter, 
 	}
 	sort.SliceStable(options, func(i, j int) bool {
 		left, right := options[i], options[j]
+		// 先按线路类别（DHCP > 静态 > SLAAC > 临时 > ULA），再按公网/私网、metric、名称。
+		if lt, rt := left.tier(), right.tier(); lt != rt {
+			return lt < rt
+		}
 		if left.ip.IsPrivate() != right.ip.IsPrivate() {
 			return !left.ip.IsPrivate()
 		}
@@ -213,6 +234,15 @@ func buildIPv6DirectConfig(host bool, hostAddress string, port int, resolved *ne
 	return cfg, cfg.Validate()
 }
 
+// addressHint prefixes an explicit-address hint with its context so the note
+// is understandable without the table row. Empty hints stay empty.
+func addressHint(hint string) string {
+	if hint == "" {
+		return ""
+	}
+	return "所选地址：" + hint
+}
+
 // ipv6ErrorText maps a start failure to a clear, actionable message for the
 // IPv6 tab. It keeps the underlying cause for the details dialog.
 func ipv6ErrorText(err error) string {
@@ -244,8 +274,10 @@ func (a *app) refreshIPv6NICOptions() {
 	adapters, listErr := netx.ListSessionAdapters()
 	options, automatic := ipv6AdapterChoices(adapters)
 	p.loadErr, p.address = loadErr, ""
+	hint := ""
 	if automatic.ip.IsValid() {
 		p.address = automatic.ip.String()
+		hint = addressHint(automatic.hint())
 	}
 	rows := []ipv6NICRow{autoIPv6NICRow()}
 	index := 0
@@ -259,6 +291,7 @@ func (a *app) refreshIPv6NICOptions() {
 			if err == nil && resolved.HasIPv6() && resolved.IPv6.IsGlobalUnicast() {
 				adapter.ip = resolved.IPv6
 				p.address = adapter.ip.WithZone("").String()
+				hint = addressHint(resolved.IPv6Hint())
 			} else {
 				adapter.ip = netip.Addr{}
 				p.note.SetText("已保存的网卡没有可用 IPv6，请重新选择。")
@@ -284,6 +317,15 @@ func (a *app) refreshIPv6NICOptions() {
 	case p.address == "" && p.note.Text() == "":
 		p.note.SetText("找不到可分享的 IPv6，请连接 IPv6 网络或更换网卡。")
 	}
+	// 范围/寿命提示：临时地址、ULA、寿命偏短或 SkipAsSource 的地址给出明确说明；
+	// 已有更严重的配置错误时以错误为准。
+	if hint != "" && (p.note.Text() == "" || p.note.Text() == "已保存的网卡没有可用 IPv6，请重新选择。") {
+		if p.address != "" {
+			p.note.SetText(hint)
+		} else {
+			p.note.SetText(strings.TrimPrefix(hint, "所选地址："))
+		}
+	}
 	p.note.SetVisible(p.note.Text() != "")
 	changed := !rowsEqualIPv6(p.model.rows, rows)
 	if changed {
@@ -306,6 +348,61 @@ func rowsEqualIPv6(a, b []ipv6NICRow) bool {
 		}
 	}
 	return true
+}
+
+// ipv6ExplicitAddresses lists the selectable IPv6 addresses on one adapter
+// for explicit user choice: every DAD-ready global-unicast IPv6 (including
+// temporary and ULA addresses, which carry a hint) ordered by the same
+// recommendation tiers as automatic selection. Link-local addresses are
+// excluded (they cannot carry a public direct session).
+func ipv6ExplicitAddresses(adapter netx.SessionAdapter) []netx.SessionAddr {
+	var out []netx.SessionAddr
+	for _, addr := range adapter.Addrs {
+		ip := addr.Addr.Unmap().WithZone("")
+		if !addr.DADOK || addr.Loopback || !ip.Is6() || ip.Is4In6() || ip.IsLinkLocalUnicast() || !ip.IsGlobalUnicast() {
+			continue
+		}
+		// 同一地址只列一次（大小写/zone/重复枚举）。
+		dup := false
+		for _, seen := range out {
+			if seen.Addr.Unmap().WithZone("") == ip {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, addr)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ci, cj := netx.ClassifyIPv6(out[i]), netx.ClassifyIPv6(out[j])
+		if ci.Range != cj.Range {
+			return ci.Range < cj.Range
+		}
+		if ci.SkipSource != cj.SkipSource {
+			return !ci.SkipSource
+		}
+		return out[i].Addr.Unmap().WithZone("").Less(out[j].Addr.Unmap().WithZone(""))
+	})
+	return out
+}
+
+// ipv6ExplicitLabel formats one explicit-address choice for user-facing lists:
+// the address plus its range/lifetime hint when it is not a preferred stable one.
+func ipv6ExplicitLabel(addr netx.SessionAddr) string {
+	ip := addr.Addr.Unmap().WithZone("")
+	label := ip.String()
+	if hint := netx.IPv6ClassHint(ip, netx.ClassifyIPv6(addr)); hint != "" {
+		label += "（" + hint + "）"
+	}
+	return label
+}
+
+// selectIPv6Address builds the pinned selection for an explicitly chosen IPv6
+// address on adapter. An empty address keeps the adapter's automatic pick.
+func selectIPv6Address(adapterID, address string) nicSelection {
+	address = strings.TrimSpace(address)
+	return nicSelection{Mode: netx.NICModePinned, AdapterID: adapterID, IPv6: address}
 }
 
 func (a *app) chooseIPv6NIC() {

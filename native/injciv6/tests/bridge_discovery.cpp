@@ -2,6 +2,7 @@
 #include "overlay_engine.h"
 
 #include <cassert>
+#include <ws2tcpip.h>
 
 using namespace icv6;
 
@@ -114,10 +115,59 @@ static void test_discovery(uint16_t bridge_base) {
     assert(client_io.sent[0].endpoint == (bridge_base ? guest_data : Endpoint::v4(loopback, advertised_port)));
 }
 
+/* A pinned pure-IPv6 client binds its companion to a wildcard address and lets
+ * the system choose each datagram's source; the host (also wildcard-bound) can
+ * answer a discovery from a different global address of the same host than the
+ * invited one. The reply must still be accepted as the configured host. */
+static Endpoint v6_ep(const char *text, uint16_t port) {
+    Endpoint e;
+    e.family = 2;
+    e.port = port;
+    assert(inet_pton(AF_INET6, text, e.addr) == 1);
+    return e;
+}
+
+static void test_pure_ipv6_alias_response() {
+    const uint16_t advertised_port = 62056;
+    const Endpoint invited = v6_ep("2001:db8::1", 62900);
+    const Endpoint alias_source = v6_ep("2001:db8::2", 62900);
+    const int lobby = 1;
+
+    TestIO client_io;
+    OverlayEngine client(&client_io);
+    EngineConfig cfg;
+    cfg.mode = ICV6_MODE_IPV6;
+    cfg.host_eps = {invited};
+    cfg.host_port = advertised_port;
+    cfg.game_port = advertised_port;
+    client.set_config(cfg);
+    client.open_channel(lobby, CHAN_LOBBY_CLIENT, 50000, 0);
+    /* A direct (IPv6-only pinned) companion is what makes the engine strict. */
+    client.open_channel(2, CHAN_GAME, advertised_port, 0, true);
+
+    uint8_t response[kDiscoverRespHdr + 8];
+    memset(response, 0, sizeof(response));
+    write_hdr(response, MSG_DISCOVER_RESP, HF_HOST_ORIGIN);
+    put_vip(response + 8, kHostVip);
+    put16(response + 12, advertised_port);
+    memcpy(response + kDiscoverRespHdr, kLobbyResp, sizeof(kLobbyResp));
+    /* The reply arrives from another address of the host's adapter. */
+    client.on_real_receive(lobby, alias_source, response, sizeof(response), 100);
+    assert(client_io.delivered.size() == 1);
+    /* The room is presented as the host VIP on the discovery port it replied from. */
+    assert(client_io.delivered[0].endpoint == Endpoint::v4(kHostVip, alias_source.port));
+    assert(memcmp(client_io.delivered[0].bytes.data(), kLobbyResp, sizeof(kLobbyResp)) == 0);
+    /* A reply from a foreign IPv4 endpoint on the direct companion is still dropped. */
+    client_io.delivered.clear();
+    client.on_real_receive(lobby, Endpoint::v4(0x0A000001u, 62900), response, sizeof(response), 200);
+    assert(client_io.delivered.empty());
+}
+
 int main() {
     test_config();
     test_discovery(0);
     test_discovery(46301);
     test_discovery(46320);
+    test_pure_ipv6_alias_response();
     puts("Discovery port regression checks passed (direct, default override, custom override)");
 }

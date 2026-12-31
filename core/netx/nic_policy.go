@@ -35,8 +35,157 @@ type SessionAddr struct {
 	Temporary  bool       // IPv6 临时（隐私）地址
 	LinkLocal  bool       // 链路本地地址
 	Loopback   bool
-	PrefixOrig int // PrefixOrigin
-	SuffixOrig int // SuffixOrigin
+	PrefixOrig int    // PrefixOrigin：0 Other、1 Manual、2 WellKnown、3 Dhcp、4 RouterAdvertisement
+	SuffixOrig int    // SuffixOrigin：0 Other、1 Manual、2 WellKnown、3 Dhcp、4 LinkLayer、5 Random
+	SkipAsSource bool // 地址项 Flags 0x8000：不作默认源地址，依赖默认路由的出站不会选它
+	ValidFor     uint32 // ValidLifetime 剩余秒数（0 未知或已用尽；0xFFFFFFFF 无限）
+	PreferredFor uint32 // PreferredLifetime 剩余秒数（0 未知；0xFFFFFFFF 无限）
+}
+
+// IP_ADAPTER_UNICAST_ADDRESS.Flags 的 SkipAsSource 位。
+const IPv6FlagSkipAsSource = 0x8000
+
+// IP_PREFIX_ORIGIN / IP_SUFFIX_ORIGIN 常量（与 iphlpapi.h 一致）。
+const (
+	PrefixOriginOther               = 0
+	PrefixOriginManual              = 1
+	PrefixOriginWellKnown           = 2
+	PrefixOriginDhcp                = 3
+	PrefixOriginRouterAdvertisement = 4
+	SuffixOriginOther               = 0
+	SuffixOriginManual              = 1
+	SuffixOriginWellKnown           = 2
+	SuffixOriginDhcp                = 3
+	SuffixOriginLinkLayer           = 4
+	SuffixOriginRandom              = 5
+)
+
+// 地址寿命阈值：剩余寿命不足以覆盖一次长时间联机的地址不参与自动推荐。
+// 临时（隐私）地址寿命常为数小时到一天，低于该阈值；稳定地址通常为 dhcp 租期或无限。
+const (
+	ipv6MinValidLifetime     = 2 * 60 * 60  // 剩有效寿命不足 2 小时的 IPv6 不推荐
+	ipv6ShortLifetimeSeconds = 12 * 60 * 60 // 低于 12 小时给出寿命提示
+)
+
+// IPv6 线路类别：数值越小越优先。自动推荐顺序：
+// 可用 DHCP > 明确静态 > 稳定 SLAAC > 其它全球来源 > 临时（Random 兜底展示）> ULA；
+// 链路本地不参与自动推荐，但在单独判定同路由器直连时使用。
+const (
+	IPv6LineNone     = 0
+	IPv6LineDHCP     = 1
+	IPv6LineStatic   = 2
+	IPv6LineSLAAC    = 3
+	IPv6LineOther    = 4
+	IPv6LineTemp     = 5
+	IPv6LineULA      = 6
+	IPv6LineLinkOnly = 7
+)
+
+func isULA(ip netip.Addr) bool {
+	if !ip.Is6() {
+		return false
+	}
+	b := ip.As16()
+	return b[0]&0xfe == 0xfc
+}
+
+// IPv6AddrClass 是一次 IPv6 地址分类结果（供推荐排序与 UI 提示共用）。
+type IPv6AddrClass struct {
+	Range      int    // IPv6Line*
+	LinkLocal  bool   // 链路本地地址
+	ULA        bool   // 唯一本地（fc00::/7）
+	Temporary  bool   // 临时（隐私）地址
+	SkipSource bool   // 不参与自动推荐（SkipAsSource 或寿命不足）
+	ShortLife  bool   // 寿命偏短（提示用）
+	Lifetime   uint32 // 生效的剩余寿命秒数（0 未知）
+}
+
+// ClassifyIPv6 依据前缀/后缀来源、临时标记与寿命给出推荐分类。
+func ClassifyIPv6(s SessionAddr) IPv6AddrClass {
+	ip := s.Addr
+	c := IPv6AddrClass{}
+	c.Temporary = s.Temporary
+	c.LinkLocal = s.LinkLocal || ip.IsLinkLocalUnicast()
+	c.ULA = isULA(ip)
+	if c.LinkLocal {
+		c.Range = IPv6LineLinkOnly
+		return c
+	}
+	if c.ULA {
+		c.Range = IPv6LineULA
+	} else {
+		switch {
+		case s.PrefixOrig == PrefixOriginDhcp || s.SuffixOrig == SuffixOriginDhcp:
+			c.Range = IPv6LineDHCP
+		case s.PrefixOrig == PrefixOriginManual:
+			c.Range = IPv6LineStatic
+		case s.PrefixOrig == PrefixOriginRouterAdvertisement || s.SuffixOrig == SuffixOriginLinkLayer:
+			c.Range = IPv6LineSLAAC
+		default:
+			c.Range = IPv6LineOther
+		}
+	}
+	if c.Temporary {
+		c.Range = IPv6LineTemp
+	} else if s.SkipAsSource {
+		c.SkipSource = true
+	}
+	life := s.ValidFor
+	if life == 0 {
+		life = s.PreferredFor
+	}
+	c.Lifetime = life
+	if life != 0 && life != ^uint32(0) {
+		if life < ipv6MinValidLifetime {
+			c.ShortLife = true
+			c.SkipSource = true
+		} else if life < ipv6ShortLifetimeSeconds {
+			c.ShortLife = true
+		}
+	}
+	// PreferredLifetime 为 0 而还有有效寿命：Windows 语义为“已弃用”（不再作首选源），
+	// 仅当调用方显式给出寿命字段时才可据此判断（ValidFor>0 或该地址已带来源）。
+	if s.PreferredFor == 0 && s.ValidFor > 0 && c.Range != IPv6LineLinkOnly {
+		c.ShortLife = true
+		if !c.ULA {
+			c.SkipSource = true
+		}
+	}
+	if s.PreferredFor != 0 && s.PreferredFor != ^uint32(0) && s.PreferredFor < ipv6MinValidLifetime {
+		c.ShortLife = true
+	}
+	return c
+}
+
+// ipv6AutoScore 返回自动推荐分（越小越优先）。链路本地、SkipAsSource 或寿命不足的
+// 稳定地址不参与自动推荐；
+// 档位：0 可用 DHCP/静态，1 稳定 SLAAC/其它，2 ULA，3 临时。
+func ipv6AutoScore(s SessionAddr) (int, bool) {
+	c := ClassifyIPv6(s)
+	if c.LinkLocal {
+		return 0, false
+	}
+	if c.SkipSource && !c.Temporary && !c.ULA {
+		return 0, false
+	}
+	rank := 0
+	switch c.Range {
+	case IPv6LineDHCP:
+		rank = 0
+	case IPv6LineStatic:
+		rank = 5
+	case IPv6LineSLAAC:
+		rank = 10
+	case IPv6LineOther:
+		rank = 11
+	case IPv6LineTemp:
+		rank = 20
+	case IPv6LineULA:
+		rank = 30
+	default:
+		return 0, false
+	}
+	return rank, true
 }
 
 // SessionAdapter 是一张可用于联机会话的网卡及其地址集合。
@@ -73,11 +222,31 @@ func (a *SessionAdapter) HasUsable() bool {
 	return false
 }
 
+// autoEntry 记录自动择优的当前最佳地址；单独成结构体便于在循环中只做一次
+// 简单比较（score 小者优先，同分取数值较小的地址）。
+type autoEntry struct {
+	valid bool
+	score int
+	addr  netip.Addr
+}
+
+func (e autoEntry) better(score int, ip netip.Addr) bool {
+	if !e.valid {
+		return true
+	}
+	if score != e.score {
+		return score < e.score
+	}
+	return ip.Less(e.addr)
+}
+
 // PrimaryAddr discards unusable addresses before comparing scope and stability.
+// IPv6 推荐顺序见 ipv6AutoScore（同卡 DHCP > 明确静态 > 稳定 SLAAC > 临时兜底 > ULA；
+// SkipAsSource 与寿命不足的稳定地址不参与自动推荐，但可被显式选择使用）；同档内按 IP 数值稳定排序。
 func (a *SessionAdapter) PrimaryAddr(family int) (netip.Addr, bool) {
-	var best netip.Addr
-	score := -1
-	for _, s := range a.Addrs {
+	var pick autoEntry
+	for i := 0; i < len(a.Addrs); i++ {
+		s := &a.Addrs[i]
 		ip := s.Addr
 		if !s.DADOK || s.Loopback || ip.Is4In6() || ip.IsLoopback() || !(ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast()) {
 			continue
@@ -85,20 +254,29 @@ func (a *SessionAdapter) PrimaryAddr(family int) (netip.Addr, bool) {
 		if !(family == 4 && ip.Is4() || family == 6 && ip.Is6()) {
 			continue
 		}
-		rank := 4
-		if ip.IsLinkLocalUnicast() {
-			rank = 0
-		} else if ip.Is6() && ip.IsPrivate() {
-			rank = 2
+		var rank int
+		if family == 6 {
+			var ok bool
+			rank, ok = ipv6AutoScore(*s)
+			if !ok {
+				continue
+			}
+		} else {
+			rank = 4
+			if ip.IsLinkLocalUnicast() {
+				rank = 0
+			} else if ip.IsPrivate() {
+				rank = 2
+			}
+			if !s.Temporary {
+				rank++
+			}
 		}
-		if !s.Temporary {
-			rank++
-		}
-		if rank > score || rank == score && ip.Less(best) {
-			score, best = rank, ip
+		if pick.better(rank, ip) {
+			pick = autoEntry{valid: true, score: rank, addr: ip}
 		}
 	}
-	return best, best.IsValid()
+	return pick.addr, pick.valid
 }
 
 // findAddr returns the SessionAddr matching ap (family+bytes) if present.
@@ -138,7 +316,53 @@ type ResolvedNIC struct {
 	IPv4Prefix int
 	IPv6       netip.Addr // 选定 IPv6 源地址（可能为空）
 	IPv6Prefix int
-	ScopeID    uint32 // IPv6 链路本地 scope（= IfIndex6）；非链路本地为 0
+	IPv6Class  IPv6AddrClass // 选定 IPv6 的分类（范围/寿命提示用）
+	ScopeID    uint32        // IPv6 链路本地 scope（= IfIndex6）；非链路本地为 0
+}
+
+// IPv6Hint 返回所选 IPv6 的提示文本（临时地址/ULA/寿命偏短/SkipAsSource），
+// 首选地址无提示时返回空字符串。
+func (r *ResolvedNIC) IPv6Hint() string {
+	if r == nil || !r.HasIPv6() {
+		return ""
+	}
+	return IPv6ClassHint(r.IPv6, r.IPv6Class)
+}
+
+// IPv6ClassHint 给出分类提示，供 IPv6 页的连接说明与结果提示使用。
+func IPv6ClassHint(ip netip.Addr, c IPv6AddrClass) string {
+	var parts []string
+	if c.ULA {
+		parts = append(parts, "唯一本地地址（fc00::/7），仅同一虚拟局域网/内网可达")
+	} else if c.Temporary {
+		parts = append(parts, "临时（隐私）地址，会被系统定期更换，仅供短期使用")
+	}
+	if c.ShortLife {
+		if l := LifeTextFor(c.Lifetime); l != "" {
+			parts = append(parts, "剩余寿命约 "+l)
+		}
+	}
+	if c.SkipSource {
+		parts = append(parts, "系统不优先将此地址作为源地址（SkipAsSource 或寿命不足）")
+	}
+	return strings.Join(parts, "；")
+}
+
+// LifeTextFor 把剩余秒数格式化为中文时长（0/未知返回空，0xFFFFFFFF 返回“无限”）。
+func LifeTextFor(sec uint32) string {
+	if sec == 0 {
+		return ""
+	}
+	if sec == ^uint32(0) {
+		return "无限"
+	}
+	if sec < 3600 {
+		return fmt.Sprintf("%d 分钟", (sec+59)/60)
+	}
+	if sec < 24*3600 {
+		return fmt.Sprintf("%d 小时", sec/3600)
+	}
+	return fmt.Sprintf("%d 天", sec/(24*3600))
 }
 
 // HasIPv4 / HasIPv6 报告解析结果是否含该族地址。
@@ -233,6 +457,7 @@ func resolveNICFrom(adapters []SessionAdapter, sel NICSelection) (*ResolvedNIC, 
 			return nil, fmt.Errorf("%w：%s 上无 %s", ErrNICStaleAddr, adapter.Name, base)
 		}
 		r.IPv6, r.IPv6Prefix = base, sa.PrefixLen
+		r.IPv6Class = ClassifyIPv6(sa)
 		if base.IsLinkLocalUnicast() {
 			// 链路本地地址的 scope 必须由本机 ifIndex 补齐，绝不能沿用对端数字。
 			zone := ap.Zone()
@@ -247,6 +472,7 @@ func resolveNICFrom(adapters []SessionAdapter, sel NICSelection) (*ResolvedNIC, 
 	} else if ap, ok := adapter.PrimaryAddr(6); ok {
 		sa, _ := adapter.findAddr(ap)
 		r.IPv6, r.IPv6Prefix = ap, sa.PrefixLen
+		r.IPv6Class = ClassifyIPv6(sa)
 		if ap.IsLinkLocalUnicast() {
 			r.ScopeID = adapter.IfIndex6
 		}
