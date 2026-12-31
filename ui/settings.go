@@ -17,7 +17,9 @@ type settingsPanel struct {
 func (a *app) settingsDrawer() Composite {
 	p := &a.settings
 	card := roundedCard(
-		heading("防火墙检查", 13),
+		bar(heading("防火墙检查", 13), HSpacer{},
+			PushButton{Text: "联机选项", OnClicked: a.advanced},
+			PushButton{Text: "状态与工具", OnClicked: a.tools}),
 		bar(fieldLabel("好友 IP 地址"), LineEdit{AssignTo: &p.peer, StretchFactor: 1, CueBanner: "输入好友的 IP", MaxLength: 80, OnTextChanged: a.clearFirewallResult}),
 		bar(PushButton{AssignTo: &p.check, Text: "检查防火墙状态", MinSize: Size{Width: 116}, OnClicked: a.checkFirewall},
 			PushButton{AssignTo: &p.copyFix, Text: "复制管理员修复命令", Visible: false, OnClicked: a.copyFirewallFix}, HSpacer{}),
@@ -117,6 +119,10 @@ func (a *app) checkFirewall() {
 			p.check.SetEnabled(true)
 			p.peer.SetEnabled(true)
 			p.repair = result.command
+			p.copyFix.SetText("复制管理员修复命令")
+			if result.removal {
+				p.copyFix.SetText("复制管理员撤销命令")
+			}
 			p.copyFix.SetVisible(p.repair != "")
 			if err != nil {
 				p.firewallNote.SetText(err.Error())

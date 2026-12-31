@@ -31,6 +31,14 @@ func (a *app) smoke() error {
 	if err := smokeCopyRow(a); err != nil {
 		return err
 	}
+	a.showSettings(true)
+	if err := a.optionsDialog(false); err != nil {
+		return err
+	}
+	if err := a.toolsDialog(false); err != nil {
+		return err
+	}
+	a.showSettings(false)
 	a.lan.role.SetCurrentIndex(1)
 	if a.lanSearch.Checked() || !windowShown(a.lanSearch) || !windowShown(a.lan.code) {
 		return errors.New("局域网客机未默认手填地址")
@@ -105,6 +113,12 @@ func (a *app) smoke() error {
 		return errors.New("云中继启动未使用自动网卡")
 	}
 	a.cloud.role.SetCurrentIndex(1)
+	if err := a.optionsDialog(false); err != nil {
+		return err
+	}
+	if err := a.toolsDialog(false); err != nil {
+		return err
+	}
 	if a.issue != nil || a.stop.Enabled() {
 		return errors.New("切换云中继身份后仍保留旧错误")
 	}
@@ -118,6 +132,12 @@ func (a *app) smoke() error {
 	}
 	if a.issue != nil || a.lan.code.Text() != "" || a.nic.table.CurrentIndex() != nicIndex {
 		return errors.New("切回局域网时未清除临时数据或恢复网卡偏好")
+	}
+	for _, page := range []int{0, 1, 2, 3, 4} {
+		a.startPage(page, false)
+		if page < 2 && (a.tabIndex != lanTab || a.host() != (page == 0)) || page == 4 && !a.about.open {
+			return errors.New("兼容启动页错误")
+		}
 	}
 	return nil
 }

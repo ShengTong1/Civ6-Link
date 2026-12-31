@@ -16,6 +16,7 @@ func main() {
 	test := flag.Bool("selftest", false, "运行本机 UDP 和覆盖网自测并退出")
 	flag.Bool("demo", false, "兼容旧版启动参数")
 	smoke := flag.Bool("smoke", false, "隐藏窗口并自测桌面控件")
+	page := flag.Int("page", -1, "启动页 0 房主，1 客机，2 状态，3 工具，4 关于")
 	flag.Parse()
 	if *test {
 		r, e := sim.FullSuite(context.Background())
@@ -26,7 +27,7 @@ func main() {
 		}
 		return
 	}
-	if e := ui.Run(*smoke); e != nil {
+	if e := ui.RunPage(*smoke, *page); e != nil {
 		if *smoke {
 			fmt.Fprintln(os.Stderr, e)
 		} else {

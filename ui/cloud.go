@@ -75,8 +75,8 @@ func connectCloud(parent context.Context, req startRequest) (*playSession, error
 		client.Close()
 		return nil, err
 	}
-	// The game connection and teardown only need the role once joined.
-	s.request = startRequest{host: req.host, cloud: true}
+	// Keep the role and preferences, never the credentials from the request.
+	s.request = startRequest{host: req.host, cloud: true, options: req.options}
 	return s, nil
 }
 
@@ -105,6 +105,7 @@ func (s *playSession) prepareBridge(parent context.Context, game inject.Game) (i
 		return inject.Config{}, err
 	}
 	cfg, err := buildCloudInjectConfig(s.request.host, params)
+	s.request.options.apply(&cfg)
 	if err != nil {
 		return cfg, err
 	}

@@ -198,6 +198,40 @@ static void test_discovery() {
     puts("PASS cloud discovery: four indexes, host-only, pending windows and ambiguity");
 }
 
+static void test_room_search() {
+    CloudIO host_io(1000), a_io(2000), b_io(3000);
+    OverlayEngine host(&host_io), a(&a_io), b(&b_io);
+    setup(host, 1, true);
+    setup(a, 2, false);
+    setup(b, 3, false);
+    a.open_channel(2, CHAN_LOBBY_CLIENT, 51000, 100);
+    b.open_channel(3, CHAN_LOBBY_CLIENT, 51001, 100);
+    const auto directed = Endpoint::v4(0xc0a801ff, 62903);
+    // A refresh before the game creates the lobby must not invent a room.
+    assert(a.on_game_send(2, directed, kLobbyReq, 4, 110) == SR_HANDLED);
+    feed(host, 4, 2, a_io.sent.back(), 111);
+    assert(host_io.delivered.empty() && host_io.sent.empty());
+    host.open_channel(4, CHAN_LOBBY_HOST, 62903, 120);
+    assert(a.on_game_send(2, directed, kLobbyReq, 4, 130) == SR_HANDLED);
+    assert(b.on_game_send(3, Endpoint::v4(0xffffffff, 62903), kLobbyReq, 4, 130) == SR_HANDLED);
+    feed(host, 4, 2, a_io.sent.back(), 131);
+    feed(host, 4, 3, b_io.sent.back(), 131);
+    assert(host_io.delivered.size() == 2);
+    const Endpoint first = host_io.delivered[0].ep, second = host_io.delivered[1].ep;
+    assert(first != second);
+    assert(host.on_game_send(4, second, kLobbyResp, 4, 132) == SR_HANDLED);
+    assert(host.on_game_send(4, first, kLobbyResp, 4, 132) == SR_HANDLED);
+    assert(host_io.sent.size() == 2 && host_io.sent[0].ep == Endpoint::relay(3, 62903) &&
+           host_io.sent[1].ep == Endpoint::relay(2, 62903));
+    feed(b, 4, 1, host_io.sent[0], 133);
+    feed(a, 4, 1, host_io.sent[1], 133);
+    assert(a_io.delivered.size() == 1 && b_io.delivered.size() == 1);
+    a.tick(500);
+    b.tick(500);
+    assert(a_io.sent.size() == 2 && b_io.sent.size() == 1); // no raw LAN retry
+    puts("PASS cloud lobby: late host, directed refresh, concurrent guests, targeted replies");
+}
+
 static void deliver_host_output(CloudIO &host_io, OverlayEngine &guest_a, OverlayEngine &guest_b, uint64_t time) {
     for (const Packet &p : host_io.sent) {
         assert(p.ep.relay_peer_id == 2 || p.ep.relay_peer_id == 3);
@@ -934,6 +968,7 @@ static void test_hook_init(const wchar_t *mode, const wchar_t *dll_path) {
 int wmain(int argc, wchar_t **argv) {
     test_frame_and_config();
     test_discovery();
+    test_room_search();
     test_game();
     test_pipe_io();
     test_pipe_rejections();

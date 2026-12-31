@@ -20,6 +20,7 @@ const waitingForGame = "等待《文明 VI》启动，随后自动加载联机�
 const waitingForSocket = "组件已激活，等待游戏打开联机端口"
 
 type startRequest struct {
+	options            playOptions
 	host, cloud        bool
 	nic                nicSelection
 	relayAddr, profile string
@@ -62,7 +63,7 @@ func issueDetails(err error) string {
 }
 
 func (a *app) readRequest() (startRequest, error) {
-	req := startRequest{host: a.host(), cloud: a.usingCloud()}
+	req := startRequest{host: a.host(), cloud: a.usingCloud(), options: a.options}
 	sel, err := a.requestNIC(nicConfigPath())
 	if err != nil {
 		return req, err
@@ -71,6 +72,7 @@ func (a *app) readRequest() (startRequest, error) {
 	if a.usingIPv6() {
 		sel.IPv4 = ""
 		req, err = a.readIPv6Request(req, sel)
+		req.options.apply(&req.direct)
 		if err != nil || !sel.IsAuto() {
 			return req, err
 		}
@@ -98,6 +100,7 @@ func (a *app) readRequest() (startRequest, error) {
 			sel.IPv4 = resolved.IPv4.String()
 		}
 		req.direct, err = buildLANConfig(req.host, a.lanSearch.Checked(), a.lan.code.Text(), sel)
+		req.options.apply(&req.direct)
 		return req, err
 	}
 
@@ -239,9 +242,13 @@ func (a *app) tick() {
 	s := a.session
 	if s != nil && s.process != 0 && !gameRunning(s.process) {
 		s.releaseGame()
-		s.retry = false
-		a.armed = true
+		s.retry = !s.request.options.Auto
+		a.armed = !s.retry
 		a.issue = nil
+		if s.retry {
+			a.message = manualStart
+			a.render()
+		}
 	}
 	if s != nil && s.client != nil && a.issue == nil {
 		select {
@@ -263,6 +270,15 @@ func (a *app) tick() {
 					s.retry = true
 				}
 				a.message, a.issue = "无法准备游戏", &playIssue{"请确认只打开了一个游戏窗口。", err}
+				a.render()
+				return
+			}
+			if (s == nil && !a.pending.options.Auto) || (s != nil && !s.request.options.Auto) {
+				a.armed = false
+				if s != nil {
+					s.retry = true
+				}
+				a.message = manualStart
 				a.render()
 				return
 			}
@@ -346,7 +362,13 @@ func (s *playSession) gameStatus() (bool, string, error) {
 	if err != nil {
 		return false, "", err
 	}
-	return sessionStatus(snap, s.game.PID, s.request.cloud)
+	ready, hint, err := sessionStatus(snap, s.game.PID, s.request.cloud)
+	if err == nil && s.request.cloud {
+		hint = cloudHint(snap, s.request.host)
+	} else if err == nil && hint == "" && s.request.direct.ConfigSeq != 0 && snap.ConfigSeq != s.request.direct.ConfigSeq {
+		hint = "等待游戏确认配置重载，若持续无响应请停止后重试"
+	}
+	return ready, hint, err
 }
 
 func sessionStatus(snap *ipc.Snapshot, pid uint32, cloud bool) (bool, string, error) {
@@ -384,7 +406,11 @@ func (a *app) attach(s *playSession, game inject.Game) {
 			} else {
 				a.session = s
 				a.message = waitingForSocket
-				a.feedback.SetText("在游戏中打开「多人模式 → 局域网」。")
+				hint := "在游戏中打开「多人模式 → 局域网」。"
+				if s.request.cloud && !s.request.host {
+					hint = "房主建好局域网房间后，刷新游戏列表即可自动搜索同一云房间。"
+				}
+				a.feedback.SetText(hint)
 			}
 			a.render()
 		})

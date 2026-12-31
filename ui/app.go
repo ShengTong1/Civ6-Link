@@ -44,6 +44,7 @@ type app struct {
 	nic                       lanNICPanel
 	nic6                      ipv6NICPanel
 	settings                  settingsPanel
+	options                   playOptions
 	about                     aboutPanel
 	settingsButton, stop      *walk.PushButton
 	aboutButton               *walk.PushButton
@@ -71,10 +72,15 @@ func fieldLabel(text string) Label {
 }
 
 func Run(smoke bool) error {
+	return RunPage(smoke, -1)
+}
+
+func RunPage(smoke bool, page int) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	a := &app{ctx: ctx, message: "未开始"}
 	a.loadSettings()
+	a.options = loadPlayOptions(playOptionsPath())
 	icon, _ := walk.NewIconFromResourceId(1)
 	window := MainWindow{
 		AssignTo: &a.mw, Title: "CivLink · 文明 VI 联机助手", Visible: false,
@@ -119,6 +125,9 @@ func Run(smoke bool) error {
 	if smoke {
 		return a.smoke()
 	}
+	if page < 0 || page > 4 {
+		a.restoreDirect()
+	}
 	a.mw.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
 		if a.busy || a.settings.checking {
 			*canceled = true
@@ -142,8 +151,25 @@ func Run(smoke bool) error {
 		}
 	}()
 	a.mw.Show()
+	a.startPage(page, true)
 	a.mw.Run()
 	return nil
+}
+
+// Legacy host and guest pages map to the LAN tab. No page starts a session.
+func (a *app) startPage(page int, interactive bool) {
+	switch page {
+	case 0, 1:
+		a.tabs.SetCurrentIndex(lanTab)
+		a.lan.role.SetCurrentIndex(page)
+	case 2, 3:
+		a.showSettings(true)
+		if interactive {
+			a.tools()
+		}
+	case 4:
+		a.openAbout()
+	}
 }
 
 func (a *app) playPage(p *playControls, tab int) TabPage {
@@ -302,7 +328,7 @@ func (a *app) resetChoice() {
 	a.cloud.code.SetText("")
 	a.cloud.admin.SetText(a.cloudSettings.Admin)
 	if a.usingCloud() {
-		a.feedback.SetText("云中继默认使用系统上网出口，不使用直连页的网卡选择。")
+		a.feedback.SetText("云中继走系统上网出口。凭邀请入房后，在游戏局域网列表刷新。")
 	}
 	a.resetFirewall()
 	a.render()

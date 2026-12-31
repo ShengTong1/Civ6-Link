@@ -24,6 +24,7 @@ import (
 type firewallResult struct {
 	message string
 	command string
+	removal bool
 }
 
 func parseFirewallPeer(input string) (netip.Addr, error) {
@@ -88,8 +89,8 @@ func inspectFirewall(parent context.Context, sel nicSelection, peer netip.Addr) 
 	var response struct {
 		State string
 		Plan  struct {
-			State, InstallCommand string
-			SchemaVersion         int
+			State, InstallCommand, RemoveCommand string
+			SchemaVersion                        int
 		}
 		Status struct {
 			State, LocalRule, ActiveRule                                          string
@@ -132,6 +133,9 @@ func inspectFirewall(parent context.Context, sel nicSelection, peer netip.Addr) 
 	case st.InboundRulesDisabled || st.LocalRuleMergeDisabled:
 		return firewallResult{}, errors.New("电脑的防火墙策略可能阻止联机，请联系管理员。")
 	case st.ActiveRule == "Exact":
+		if st.LocalRule == "Exact" && plan.SchemaVersion == 1 && plan.State == "Planned" && plan.RemoveCommand != "" {
+			return firewallResult{message: "已有专用放行规则，可复制撤销命令供管理员审核。", command: plan.RemoveCommand, removal: true}, nil
+		}
 		return firewallResult{message: "已找到适用于这位好友的放行规则。"}, nil
 	case st.ActiveRule == "Mismatch" || st.LocalRule == "Mismatch":
 		return firewallResult{}, errors.New("已有规则与当前网络不符，请联系管理员核查。")
