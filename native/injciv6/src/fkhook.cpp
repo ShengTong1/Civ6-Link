@@ -149,7 +149,18 @@ static CritSec g_channel_cs; // serialize open and close outside registry and po
  * belongs to the channel that raised it, is cleared when that kind is
  * (re)opened successfully or when it sends successfully again, and is a
  * recoverable warning: it never turns the DLL state into ERROR. */
-static std::string g_game_error, g_lobby_error, g_cloud_error;
+static std::string g_game_error, g_lobby_error, g_search_error, g_cloud_error;
+// Opening another socket does not prove a failed send has recovered.
+static std::string g_send_errors[CHAN_LOBBY_CLIENT + 1];
+
+static std::string direct_warning() {
+    CsGuard policy(g_cfg_cs);
+    for (const auto kind : {CHAN_GAME, CHAN_LOBBY_HOST, CHAN_LOBBY_CLIENT}) {
+        if (!g_send_errors[kind].empty()) return g_send_errors[kind];
+    }
+    if (!g_game_error.empty()) return g_game_error;
+    return g_lobby_error.empty() ? g_search_error : g_lobby_error;
+}
 
 /* Completion callbacks queued with QueueUserAPC by a detour. The context and
  * the callback outlive the detour, so every queued callback is counted in
@@ -164,7 +175,8 @@ static void channel_error(ChanKind kind, const char *message) {
     CsGuard policy(g_cfg_cs);
     if (kind == CHAN_GAME) g_game_error = message;
     else if (kind == CHAN_LOBBY_HOST) g_lobby_error = message;
-    else g_cloud_error = message;
+    else if (g_cloud) g_cloud_error = message;
+    else g_search_error = message;
     g_ipc_dirty = true;
 }
 /* message == NULL clears every channel warning of that kind. */
@@ -172,7 +184,8 @@ static void clear_channel_error(ChanKind kind) {
     CsGuard policy(g_cfg_cs);
     if (kind == CHAN_GAME) g_game_error.clear();
     else if (kind == CHAN_LOBBY_HOST) g_lobby_error.clear();
-    else g_cloud_error.clear();
+    else if (g_cloud) g_cloud_error.clear();
+    else g_search_error.clear();
     g_ipc_dirty = true;
 }
 static bool cloud_warning() {
@@ -405,7 +418,8 @@ public:
                 SOCKET n = create_companion_v6(ms->kind == CHAN_LOBBY_CLIENT ? 0 : ms->port, true);
                 if (n == INVALID_SOCKET) {
                     g_last_wsa = WSAGetLastError();
-                    channel_error(ms->kind, "IPv6 伴随套接字创建失败，请检查网卡和端口");
+                    g_send_errors[ms->kind] = "IPv6 伴随套接字创建失败，请检查网卡和端口";
+                    g_ipc_dirty = true;
                     return false;
                 }
                 SOCKET expected = INVALID_SOCKET;
@@ -425,14 +439,16 @@ public:
         int r = nic_send(*ms, sock, to.family == 2 ? 6 : 4, (sockaddr *)&ss, sl, data, len);
         if (r == SOCKET_ERROR) {
             int e = WSAGetLastError();
+            g_send_errors[ms->kind] = g_nic_pinned ? "指定网卡发送失败，请检查路由和地址" : "发送失败，请检查网络和地址";
+            g_ipc_dirty = true;
             if (e != WSAEWOULDBLOCK) {
                 g_last_wsa = e;
-                if (g_nic_pinned) channel_error(ms->kind, "指定网卡发送失败，请检查路由和地址");
                 LOGD("hook: send to %s failed, error %d", to.str().c_str(), e);
             }
             return false;
         }
-        clear_channel_error(ms->kind); /* a successful send ends that channel's warning */
+        g_send_errors[ms->kind].clear();
+        clear_channel_error(ms->kind);
         return true;
     }
 
@@ -630,13 +646,7 @@ static Route route_send(SOCKET s, const sockaddr *to, int tolen, const uint8_t *
         if (channel_blocked(*ms)) return ROUTE_DENIED;
     }
     SendResult r = g_engine->on_game_send(ms->chan, dst, data, len, now_ms());
-    /* An overlay-managed send that the engine accepted ends the warnings of
-     * the channel that sent it and of the game traffic it answered. */
-    if (r == SR_HANDLED) {
-        clear_channel_error(ms->kind);
-        if (ms->kind == CHAN_LOBBY_HOST) clear_channel_error(CHAN_LOBBY_CLIENT);
-        else if (ms->kind == CHAN_LOBBY_CLIENT) clear_channel_error(CHAN_LOBBY_HOST);
-    }
+    // Consumption prevents raw fallback. Only send_real knows about recovery.
     return r == SR_PASSTHROUGH ? ROUTE_SYSTEM : ROUTE_HANDLED;
 }
 
@@ -1612,8 +1622,7 @@ static void publish_ipc() {
          * most recent per-channel warning in direct mode). A warning never
          * drives the DLL state to ERROR. */
         last_err = g_last_error;
-        warning_msg = g_cloud_error;
-        if (!c.cloud) warning_msg = g_game_error.empty() ? g_lobby_error : g_game_error;
+        warning_msg = c.cloud ? g_cloud_error : direct_warning();
         reloads = g_reload_count;
         cfg_err = g_config_error;
         res_fail = g_resolve_failed;

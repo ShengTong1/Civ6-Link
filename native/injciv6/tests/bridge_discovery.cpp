@@ -14,10 +14,11 @@ struct Datagram {
 struct TestIO : EngineIO {
     std::vector<Datagram> sent;
     std::vector<Datagram> delivered;
+    bool succeed = true;
 
     bool send_real(int, const Endpoint &to, const uint8_t *data, int len) override {
         sent.push_back({to, {data, data + len}});
-        return true;
+        return succeed;
     }
     void deliver(int, const Endpoint &from, const uint8_t *data, int len) override {
         delivered.push_back({from, {data, data + len}});
@@ -28,6 +29,8 @@ struct TestIO : EngineIO {
 static void test_config() {
     Config config;
     std::string err;
+    assert(parse_config_json(R"({"role":"client","mode":"vlan_broadcast","host_address":"","vlan_broadcast_fanout":true})", config, err));
+    assert(config.role == ICV6_ROLE_CLIENT && config.mode == ICV6_MODE_VLAN_BROADCAST && config.vlan_broadcast_fanout);
     assert(config.bridge_discovery_base == 0);
     assert(parse_config_json(R"({"bridge_discovery_base":46301})", config, err));
     assert(config.bridge_discovery_base == 46301);
@@ -85,6 +88,10 @@ static void test_discovery(uint16_t bridge_base) {
         host.open_channel(lobby, CHAN_LOBBY_HOST, native_port, now + 400);
         host.on_real_receive(lobby, host_route, request.data(), (int)request.size(), now + 400);
         assert(host_io.delivered.size() == 1);
+        host_io.succeed = false;
+        assert(host.on_game_send(lobby, host_io.delivered[0].endpoint, kLobbyResp, sizeof(kLobbyResp), now + 400) == SR_DROPPED);
+        host_io.sent.clear();
+        host_io.succeed = true;
         assert(host.on_game_send(lobby, host_io.delivered[0].endpoint, kLobbyResp, sizeof(kLobbyResp), now + 400) == SR_HANDLED);
         assert(host_io.sent.size() == 1);
         const Datagram &reply = host_io.sent[0];
@@ -100,6 +107,10 @@ static void test_discovery(uint16_t bridge_base) {
         host.close_channel(lobby, now + 400);
     }
 
+    client_io.succeed = false;
+    assert(client.on_game_send(lobby, Endpoint::v4(0xFFFFFFFFu, 62900), kLobbyReq, sizeof(kLobbyReq), 2099) == SR_DROPPED);
+    client_io.sent.clear();
+    client_io.succeed = true;
     Endpoint extra_slot = Endpoint::v4(0xFFFFFFFFu, 62904);
     assert(client.on_game_send(lobby, extra_slot, kLobbyReq, sizeof(kLobbyReq), 2100) == SR_HANDLED);
     if (bridge_base) assert(client_io.sent.empty());

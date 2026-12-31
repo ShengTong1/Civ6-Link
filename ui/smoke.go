@@ -32,17 +32,35 @@ func (a *app) smoke() error {
 		return err
 	}
 	a.lan.role.SetCurrentIndex(1)
+	if a.lanSearch.Checked() || !windowShown(a.lanSearch) || !windowShown(a.lan.code) {
+		return errors.New("局域网客机未默认手填地址")
+	}
 	a.startPlay()
 	if a.issue == nil {
 		return errors.New("局域网无效请求未被拦截")
 	}
 	nicIndex := a.nic.table.CurrentIndex()
+	a.lan.code.SetText("192.168.1.2")
+	table, start := a.nic.table.BoundsPixels(), a.lan.start.BoundsPixels()
+	a.lanSearch.SetChecked(true)
+	search, searchErr := a.readRequest()
+	if searchErr != nil || search.direct.Mode != "vlan_broadcast" || search.direct.HostAddress != "" ||
+		windowShown(a.lan.code) || !windowShown(a.lanSearchHint) || a.lan.paste.Enabled() ||
+		table != a.nic.table.BoundsPixels() || start != a.lan.start.BoundsPixels() {
+		return fmt.Errorf("局域网自动搜索配置或布局错误，%v", searchErr)
+	}
+	a.lanSearch.SetChecked(false)
+	manual, manualErr := a.readRequest()
+	if manualErr != nil || manual.direct.HostAddress != "192.168.1.2" || !a.lan.paste.Enabled() || !windowShown(a.lan.code) {
+		return errors.New("关闭自动搜索后未恢复手填地址")
+	}
+	a.lanSearch.SetChecked(true)
 
 	// IPv6 tab: host shares an IPv6 address, guest needs a valid IPv6 target.
 	if err := a.tabs.SetCurrentIndex(ipv6Tab); err != nil {
 		return err
 	}
-	if !a.usingIPv6() || a.lan.code.Text() != "" || a.nic.table.Visible() {
+	if !a.usingIPv6() || a.lan.code.Text() != "" || a.nic.table.Visible() || a.lanSearch.Visible() {
 		return errors.New("切换到 IPv6 页后残留局域网状态或网卡表未切换")
 	}
 	if a.nic6.model.rows[0].cells != [3]string{"自动选择", "", ""} {

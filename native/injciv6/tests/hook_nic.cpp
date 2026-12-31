@@ -95,6 +95,36 @@ int main() {
     check(raw_calls == 0, "no raw traffic for rejected sockets");
     check(d_closesocket(s) == 0 && !rejected_socket(s), "close clears rejection");
 
+    {
+        EngineConfig cfg;
+        cfg.mode = ICV6_MODE_VLAN_BROADCAST;
+        cfg.bcast_v4 = {0xc00002ff};
+        engine.set_config(cfg);
+        static unsigned attempts, successes;
+        o_sendto = [](SOCKET, const char *, int len, int, const sockaddr *, int) -> int {
+            if (successes & (1u << attempts++)) return len;
+            WSASetLastError(WSAEACCES);
+            return SOCKET_ERROR;
+        };
+        SOCKET search = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        check(register_socket(search, CHAN_LOBBY_CLIENT, 0) != nullptr, "register discovery test");
+        auto probe = [&] { return d_sendto(search, discovery, sizeof(discovery), 0, to, sizeof(dst)); };
+        check(probe() == 4 && attempts == 2 && !direct_warning().empty(), "all failed, consumed without raw fallback");
+        successes = 1u << 3;
+        check(probe() == 4 && attempts == 4 && direct_warning().empty(), "later successful target recovers");
+        successes = 1u << 4;
+        check(probe() == 4 && attempts == 6 && !direct_warning().empty(), "later failed target remains visible");
+        channel_error(CHAN_LOBBY_HOST, "host warning");
+        successes = ~0u;
+        engine.tick(now_ms() + 300);
+        check(attempts == 12 && direct_warning() == "host warning", "delayed success clears only search warning");
+        clear_channel_error(CHAN_LOBBY_HOST);
+        check(direct_warning().empty(), "delayed raw recovered");
+        d_closesocket(search);
+        o_sendto = raw_sendto;
+        engine.set_config(EngineConfig{});
+    }
+
     g_nic_pinned = true;
     for (int delta : {3, 4, 99}) {
         check(product_port(62900 + delta), "local discovery range");
@@ -294,6 +324,7 @@ int main() {
 
     /* ---- cloud warning is a recoverable per-channel state, cleared on recovery ---- */
     {
+        g_cloud = true;
         /* Every kind keeps its own slot: game, host lobby, and the shared
          * lobby/cloud slot for searching and discovery destinations. */
         clear_channel_error(CHAN_GAME);
@@ -312,6 +343,7 @@ int main() {
         clear_channel_error(CHAN_GAME);
         clear_channel_error(CHAN_LOBBY_CLIENT);
         check(g_game_error.empty() && g_cloud_error.empty(), "all warnings cleared");
+        g_cloud = false;
     }
 
     WSACleanup();

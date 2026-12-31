@@ -94,21 +94,11 @@ func (a *app) readRequest() (startRequest, error) {
 		if resolved != nil && !resolved.HasIPv4() {
 			return req, errors.New("所选网卡没有可用于局域网联机的 IPv4 地址，请重选。")
 		}
-		req.direct = inject.DefaultConfig()
-		if req.host {
-			req.direct.Role = "host"
-		} else {
-			host, err := netx.ParseHostInput(a.controls().code.Text())
-			if err != nil {
-				return req, errors.New("请粘贴房主发来的地址或地址邀请码。")
-			}
-			req.direct.Role, req.direct.HostAddress, req.direct.HostPort = "client", host.Host, uint16(host.Port)
-		}
 		if resolved != nil {
 			sel.IPv4 = resolved.IPv4.String()
 		}
-		applyNICToInjectConfig(&req.direct, sel)
-		return req, req.direct.Validate()
+		req.direct, err = buildLANConfig(req.host, a.lanSearch.Checked(), a.lan.code.Text(), sel)
+		return req, err
 	}
 
 	if !req.host {
@@ -129,6 +119,25 @@ func (a *app) readRequest() (startRequest, error) {
 	}
 	req.admin = relay.Credential(key)
 	return req, nil
+}
+
+func buildLANConfig(host, search bool, input string, sel nicSelection) (inject.Config, error) {
+	cfg := inject.DefaultConfig()
+	switch {
+	case host:
+		cfg.Role = "host"
+	case search:
+		cfg.Role, cfg.Mode = "client", "vlan_broadcast"
+		cfg.HostAddress, cfg.VlanBroadcastFanout = "", true
+	default:
+		target, err := netx.ParseHostInput(input)
+		if err != nil {
+			return cfg, errors.New("请粘贴房主发来的地址或地址邀请码。")
+		}
+		cfg.Role, cfg.HostAddress, cfg.HostPort = "client", target.Host, uint16(target.Port)
+	}
+	applyNICToInjectConfig(&cfg, sel)
+	return cfg, cfg.Validate()
 }
 
 // readIPv6Request builds a direct IPv6 session request. The host shares its
@@ -278,13 +287,15 @@ func (a *app) tick() {
 	}
 	if s != nil && s.process != 0 && a.issue == nil {
 		message := "正在连接云中继…"
-		ready, err := s.gameStatus()
+		ready, warningText, err := s.gameStatus()
 		if err != nil {
 			a.message, a.issue = "联机通道异常", err
 			a.render()
 			return
 		}
-		if s.client != nil && s.transport != nil && !s.transport.Stats().Connected {
+		if warningText != "" {
+			message = "联机提醒 · " + warningText
+		} else if s.client != nil && s.transport != nil && !s.transport.Stats().Connected {
 			message = "正在连接云中继…"
 		} else if ready {
 			message = "已就绪，可以进入游戏"
@@ -325,17 +336,26 @@ func (s *playSession) bridgeStatus() error {
 	return nil
 }
 
-func (s *playSession) gameStatus() (bool, error) {
+func (s *playSession) gameStatus() (bool, string, error) {
 	if err := s.bridgeStatus(); err != nil {
-		return false, err
+		return false, "", err
 	}
 	var reader ipc.StateReader
 	defer reader.Close()
 	snap, err := reader.Read(s.game.PID)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	return inject.HookStatus(snap, s.game.PID)
+	return sessionStatus(snap, s.game.PID, s.request.cloud)
+}
+
+func sessionStatus(snap *ipc.Snapshot, pid uint32, cloud bool) (bool, string, error) {
+	ready, err := inject.HookStatus(snap, pid)
+	if err != nil || cloud {
+		return ready, "", err
+	}
+	// Keep polling recoverable warnings so a later successful send clears them.
+	return ready, snap.LastError, nil
 }
 
 func (a *app) attach(s *playSession, game inject.Game) {

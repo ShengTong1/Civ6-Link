@@ -39,6 +39,8 @@ type app struct {
 	tabs                      *walk.TabWidget
 	tabIndex                  int
 	lan, ipv6, cloud          playControls
+	lanSearch                 *walk.CheckBox
+	lanSearchHint             *walk.Label
 	nic                       lanNICPanel
 	nic6                      ipv6NICPanel
 	settings                  settingsPanel
@@ -153,10 +155,18 @@ func (a *app) playPage(p *playControls, tab int) TabPage {
 	} else if ipv6 {
 		title = "IPv6 直连"
 	}
-	rows := []Widget{
-		bar(fieldLabel("你的身份"),
-			ComboBox{AssignTo: &p.role, Model: []string{"我要建房（房主）", "我要加入（客机）"}, CurrentIndex: 0, OnCurrentIndexChanged: a.resetChoice}, HSpacer{}),
+	roleRow := bar(fieldLabel("你的身份"),
+		ComboBox{AssignTo: &p.role, Model: []string{"我要建房（房主）", "我要加入（客机）"}, CurrentIndex: 0, OnCurrentIndexChanged: a.resetChoice}, HSpacer{})
+	if tab == lanTab {
+		roleRow.Children = append(roleRow.Children, CheckBox{AssignTo: &a.lanSearch, Visible: false,
+			Text: "自动搜索房间（局域网广播）", OnCheckedChanged: func() {
+				if a.ready && a.idle() {
+					a.codeChanged()
+					a.render()
+				}
+			}})
 	}
+	rows := []Widget{roleRow}
 	if cloud {
 		address := a.cloudSettings.RelayAddr
 		if address == defaultCloudEndpoint {
@@ -184,8 +194,12 @@ func (a *app) playPage(p *playControls, tab int) TabPage {
 	codeFields := []Widget{
 		Label{AssignTo: &p.codeLabel, MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}},
 		LineEdit{AssignTo: &p.code, MaxLength: maxInviteInput, StretchFactor: 1, OnTextChanged: a.codeChanged},
-		PushButton{AssignTo: &p.paste, Text: "粘贴", MinSize: Size{Width: 90}, OnClicked: a.pasteInvite},
 	}
+	if tab == lanTab {
+		codeFields = append(codeFields, Label{AssignTo: &a.lanSearchHint, Visible: false, StretchFactor: 1,
+			Text: "向局域网广播搜索房间，无需填写地址", TextColor: dim, EllipsisMode: EllipsisEnd})
+	}
+	codeFields = append(codeFields, PushButton{AssignTo: &p.paste, Text: "粘贴", MinSize: Size{Width: 90}, OnClicked: a.pasteInvite})
 	if cloud {
 		codeFields = append(codeFields, PushButton{AssignTo: &p.copy, Text: "复制邀请", MinSize: Size{Width: 90},
 			ToolTipText: "中继传输未加密，请只把邀请发给好友。", OnClicked: a.copyInvite})
@@ -298,6 +312,7 @@ func (a *app) render() {
 	p := a.controls()
 	host, cloud, idle := a.host(), a.usingCloud(), a.idle()
 	ipv6 := a.usingIPv6()
+	search := a.tabIndex == lanTab && !host && a.lanSearch.Checked()
 	p.role.SetEnabled(idle)
 	a.nic.table.SetEnabled(idle)
 	a.nic6.table.SetEnabled(idle)
@@ -322,6 +337,10 @@ func (a *app) render() {
 		p.codeLabel.SetText("房主 IPv6")
 		p.code.SetCueBanner("IPv6 地址或 [IPv6]:端口，也可粘贴邀请码")
 	} else {
+		a.lanSearch.SetVisible(!host)
+		a.lanSearch.SetEnabled(idle)
+		a.lanSearchHint.SetVisible(search)
+		p.code.SetVisible(!search)
 		a.nic.copy.SetVisible(host)
 		a.nic.copy.SetEnabled(host && a.shareAddress(false) != "")
 		p.codeRow.SetVisible(!host)
@@ -330,7 +349,7 @@ func (a *app) render() {
 	}
 	p.code.SetReadOnly(host || !idle)
 	p.paste.SetVisible(!host)
-	p.paste.SetEnabled(idle)
+	p.paste.SetEnabled(idle && !search)
 	p.start.SetEnabled(!a.settings.checking && (idle || (!a.busy && a.session != nil && a.session.retry)))
 	a.stop.SetEnabled(!a.settings.checking && !a.busy && (a.armed || a.session != nil))
 	a.stop.SetText("停止联机")

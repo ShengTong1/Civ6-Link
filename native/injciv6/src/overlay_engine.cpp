@@ -917,8 +917,7 @@ SendResult OverlayEngine::host_lobby_send(int chan, const Endpoint &to, const ui
         put_vip(b + 8, kHostVip);
         put16(b + 12, game_port_ ? game_port_ : cfg_.game_port);
         memcpy(b + kDiscoverRespHdr, data, (size_t)len);
-        send(chan, it->second.ep, b, kDiscoverRespHdr + len);
-        return SR_HANDLED;
+        return send(chan, it->second.ep, b, kDiscoverRespHdr + len) ? SR_HANDLED : SR_DROPPED;
     }
     if (vip_in_net(a)) {
         stats_.dropped++;
@@ -1457,6 +1456,7 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
     last_search_ = now;
     int idx = to.port - cfg_.disc_base;
     bool handled = false;
+    bool sent = false;
 
     uint8_t req[kDiscoverReqLen];
     write_hdr(req, MSG_DISCOVER_REQ, hdr_flags_client());
@@ -1493,8 +1493,9 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
             for (const Endpoint &h : cfg_.host_eps) {
                 Endpoint t = h;
                 t.port = cfg_.bridge_discovery_base + idx;
-                send(chan, t, req, kDiscoverReqLen);
+                if (send(chan, t, req, kDiscoverReqLen)) sent = true;
             }
+            if (!sent) return SR_DROPPED;
         }
         return SR_HANDLED; /* the discovery override carries overlay frames only */
     }
@@ -1504,7 +1505,7 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
             for (const Endpoint &h : cfg_.host_eps) {
                 Endpoint t = h;
                 t.port = to.port;
-                send(chan, t, req, kDiscoverReqLen);
+                if (send(chan, t, req, kDiscoverReqLen)) sent = true;
                 if (h.family == 1) schedule_raw(chan, t, data, now);
             }
         }
@@ -1517,7 +1518,10 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
             targets.push_back(0xFFFFFFFFu);
             for (uint32_t b : targets) {
                 Endpoint t = Endpoint::v4(b, to.port);
-                if (send(chan, t, req, kDiscoverReqLen)) stats_.fanout++;
+                if (send(chan, t, req, kDiscoverReqLen)) {
+                    sent = true;
+                    stats_.fanout++;
+                }
                 schedule_raw(chan, t, data, now);
             }
             handled = true;
@@ -1525,7 +1529,8 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
             return SR_PASSTHROUGH; /* plain broadcast for the rest of the range */
         }
     }
-    return handled ? SR_HANDLED : SR_PASSTHROUGH;
+    if (!handled) return SR_PASSTHROUGH;
+    return sent ? SR_HANDLED : SR_DROPPED;
 }
 
 void OverlayEngine::client_lobby_receive(int chan, const Endpoint &from, const uint8_t *p, int len, uint64_t now) {
