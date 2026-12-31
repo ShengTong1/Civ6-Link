@@ -153,6 +153,9 @@ func (o playOptions) reload(c inject.Config, input string, search bool) (inject.
 				return c, err
 			}
 			c.Mode, c.HostAddress, c.HostPort = "auto", target.Host, uint16(target.Port)
+			// Switching back from search to a manual target turns fanout off so
+			// an unresolved host is reported instead of broadcast.
+			c.VlanBroadcastFanout = false
 		}
 	}
 	c.ConfigSeq++
@@ -286,11 +289,41 @@ func (a *app) optionsDialog(run bool) error {
 	return nil
 }
 
+// writeConfig writes cfg to the game config path, merging any unmodeled
+// foreign fields from the current file (so DLL-supported options such as
+// debug_block_p2p survive a rewrite), and records the digest of what was
+// actually written. This is used both for the initial attach (new session
+// takeover) and for hot reloads.
+func (s *playSession) writeConfig(cfg inject.Config) error {
+	path := inject.ConfigPath(s.game.Exe)
+	oldRaw, err := inject.ReadConfigRaw(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	b, err := inject.ConfigRawFrom(cfg, oldRaw)
+	if err != nil {
+		return err
+	}
+	if err := inject.WriteConfigBytes(path, b); err != nil {
+		return err
+	}
+	s.configDigest = inject.RawDigest(b)
+	return nil
+}
+
 func (s *playSession) writeDirect(cfg inject.Config) error {
 	if s.request.cloud || cfg.IsCloud() || s.process == 0 || !gameRunning(s.process) {
 		return errors.New("没有可重载的直连会话")
 	}
 	path := inject.ConfigPath(s.game.Exe)
+	oldRaw, err := inject.ReadConfigRaw(path)
+	if err != nil {
+		return err
+	}
+	// Ownership of the on-disk config: the modeled fields must still match the
+	// in-memory request snapshot this session started from. Otherwise the
+	// config was changed by another program (or this is a stale snapshot from
+	// before the caller refreshed s.request.direct) and must not be rewritten.
 	prev, err := inject.ReadConfig(path)
 	if err != nil {
 		return err
@@ -298,5 +331,19 @@ func (s *playSession) writeDirect(cfg inject.Config) error {
 	if prev != s.request.direct {
 		return errors.New("游戏配置已被其他程序修改，请停止联机后重试")
 	}
-	return inject.WriteConfig(path, cfg)
+	// Even when the modeled fields match, an unmodeled field (such as
+	// debug_block_p2p) or a full replacement changes the raw bytes this session
+	// wrote, so compare digests to catch those external changes too.
+	if s.configDigest != "" && inject.RawDigest(oldRaw) != s.configDigest {
+		return errors.New("游戏配置已被其他程序修改，请停止联机后重试")
+	}
+	b, err := inject.ConfigRawFrom(cfg, oldRaw)
+	if err != nil {
+		return err
+	}
+	if err := inject.WriteConfigBytes(path, b); err != nil {
+		return err
+	}
+	s.configDigest = inject.RawDigest(b)
+	return nil
 }

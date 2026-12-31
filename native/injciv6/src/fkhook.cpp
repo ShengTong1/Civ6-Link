@@ -188,9 +188,18 @@ static void clear_channel_error(ChanKind kind) {
     else g_search_error.clear();
     g_ipc_dirty = true;
 }
-static bool cloud_warning() {
+/* Aggregates the recoverable warnings that must reach the desktop in cloud
+ * mode. Cloud mode carries every channel over the relay pipe, so the relay
+ * warning (g_cloud_error), a game send failure (g_game_error), a host lobby
+ * bind/send failure (g_lobby_error) and a guest search failure (g_search_error)
+ * are all published. Each slot is cleared independently when its own channel
+ * recovers, so one channel's success never hides another channel's failure. */
+static std::string cloud_warning_text() {
     CsGuard policy(g_cfg_cs);
-    return !g_cloud_error.empty();
+    if (!g_cloud_error.empty()) return g_cloud_error;
+    if (!g_game_error.empty()) return g_game_error;
+    if (!g_lobby_error.empty()) return g_lobby_error;
+    return g_search_error;
 }
 static Config g_cfg;
 static EngineConfig g_ecfg;
@@ -398,10 +407,11 @@ public:
             if (ms->kind != CHAN_GAME && (index < 0 || index >= kBridgeDiscoveryPortCount)) return false;
             const uint8_t channel = ms->kind == CHAN_GAME ? 0 : static_cast<uint8_t>(index + 1);
             const bool ok = g_relay->send(to.relay_peer_id, channel, data, len);
-            /* A successful cloud send means the relay path works again. */
+            /* A successful cloud send proves only this channel works again:
+             * clear it, not a sibling channel. A host game/lobby send must not
+             * hide a guest discovery/bind failure, and vice versa. */
             if (ok) {
                 clear_channel_error(ms->kind);
-                clear_channel_error(CHAN_LOBBY_CLIENT);
             } else {
                 channel_error(ms->kind, "云中继发送失败，请检查服务器连接");
             }
@@ -467,6 +477,10 @@ public:
     }
 
     uint64_t rand64() override { return secure_rand64(); }
+
+    void report_channel_error(ChanKind kind, const char *message) override {
+        channel_error(kind, message);
+    }
 
     void discard_virtual(Vip vip) override {
         SrwShared registry(&g_reg_lock);
@@ -1379,6 +1393,7 @@ static EngineConfig make_engine_config(const Config &c, const std::vector<Endpoi
     e.bcast_v4 = bcast;
     e.drop_direct = c.debug_drop_direct;
     e.block_p2p = c.debug_block_p2p;
+    e.manual_host = !c.host_address.empty();
     return e;
 }
 
@@ -1587,7 +1602,10 @@ static void re_resolve_host() {
              * warning text, never g_last_error (which holds terminal errors). */
             g_lobby_error = err;
             g_ipc_dirty = true;
-            if (!pinned || g_ecfg.host_eps.empty()) return;
+            /* Never drop the last good endpoints on a transient re-resolution
+             * failure, including a fixed (pinned) NIC: keep sending to the
+             * existing host instead of clearing host_eps and fanouting. */
+            return;
         } else {
             if (g_resolve_failed) g_lobby_error.clear();
             g_resolve_failed = false;
@@ -1622,7 +1640,7 @@ static void publish_ipc() {
          * most recent per-channel warning in direct mode). A warning never
          * drives the DLL state to ERROR. */
         last_err = g_last_error;
-        warning_msg = c.cloud ? g_cloud_error : direct_warning();
+        warning_msg = c.cloud ? cloud_warning_text() : direct_warning();
         reloads = g_reload_count;
         cfg_err = g_config_error;
         res_fail = g_resolve_failed;

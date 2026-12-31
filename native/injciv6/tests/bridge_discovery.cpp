@@ -1,4 +1,4 @@
-#include "icv6_config.h"
+﻿#include "icv6_config.h"
 #include "overlay_engine.h"
 
 #include <cassert>
@@ -14,6 +14,7 @@ struct Datagram {
 struct TestIO : EngineIO {
     std::vector<Datagram> sent;
     std::vector<Datagram> delivered;
+    std::vector<std::string> errors;
     bool succeed = true;
 
     bool send_real(int, const Endpoint &to, const uint8_t *data, int len) override {
@@ -23,6 +24,7 @@ struct TestIO : EngineIO {
     void deliver(int, const Endpoint &from, const uint8_t *data, int len) override {
         delivered.push_back({from, {data, data + len}});
     }
+    void report_channel_error(ChanKind, const char *message) override { errors.push_back(message); }
     uint64_t rand64() override { return 1; }
 };
 
@@ -174,11 +176,71 @@ static void test_pure_ipv6_alias_response() {
     assert(client_io.delivered.empty());
 }
 
+/* Round-3 audit P1-2, engine level: a manually configured host that resolved to
+ * no endpoint must not fan out to the subnet/limited broadcast, must report the
+ * failure once, and a target switch must retire the delayed raw copies that
+ * would otherwise replay 4-byte lobby packets to the old broadcast. */
+static void test_manual_host_no_fanout() {
+    const uint32_t subnet = 0xC0A802FFu;      /* 192.168.2.255 directed broadcast */
+    const uint32_t host_ip = 0x0A000009u;     /* 10.0.0.9 resolved host */
+    const int lobby = 1;
+
+    TestIO io;
+    OverlayEngine client(&io);
+    EngineConfig cfg;
+    cfg.role = ICV6_ROLE_CLIENT;
+    cfg.mode = ICV6_MODE_AUTO;
+    cfg.fanout = true;
+    cfg.manual_host = true;
+    cfg.host_eps = {};                  /* resolution produced no endpoint */
+    cfg.bcast_v4 = {subnet};
+    client.set_config(cfg);
+    client.open_channel(lobby, CHAN_LOBBY_CLIENT, 50000, 0);
+
+    uint8_t req[sizeof(kLobbyReq)];
+    memcpy(req, kLobbyReq, sizeof(kLobbyReq));
+    for (int offset : {0, 10, 99}) {
+        const Endpoint bcast = Endpoint::v4(0xFFFFFFFFu, static_cast<uint16_t>(62900 + offset));
+        assert(client.on_game_send(lobby, bcast, req, 4, 1000) == SR_DROPPED);
+    }
+    assert(io.sent.empty());                        /* no directed/limited broadcast */
+    assert(io.errors.size() == 1);                  /* one report per episode, not per retry */
+    io.errors.clear();
+    client.tick(1300);
+    assert(io.sent.empty());                        /* no delayed raw copy either */
+
+    /* Target resolves: an explicit host gets the discovery request; nothing is
+     * replayed to the old broadcast address. */
+    cfg.host_eps = {Endpoint::v4(host_ip, 62056)};
+    client.set_config(cfg);
+    const Endpoint bcast = Endpoint::v4(0xFFFFFFFFu, 62900);
+    assert(client.on_game_send(lobby, bcast, req, 4, 2000) == SR_HANDLED);
+    assert(io.sent.size() == 1 && io.sent[0].endpoint == Endpoint::v4(host_ip, 62900));
+    io.sent.clear();
+    client.tick(2400);
+    /* Only the scheduled raw copy to the new host (4-byte lobby request). */
+    assert(io.sent.size() == 1 && io.sent[0].endpoint == Endpoint::v4(host_ip, 62900));
+    assert(io.sent[0].bytes.size() == 4);
+    assert(io.errors.empty());                      /* resolved target does not report */
+
+    /* Search mode keeps fanout: vlan_broadcast broadcasts to subnet + limited. */
+    cfg.mode = ICV6_MODE_VLAN_BROADCAST;
+    cfg.manual_host = false;
+    cfg.host_eps = {};
+    client.set_config(cfg);
+    io.sent.clear();
+    assert(client.on_game_send(lobby, bcast, req, 4, 3000) == SR_HANDLED);
+    assert(io.sent.size() == 2);
+    assert(io.sent[0].endpoint == Endpoint::v4(subnet, 62900));
+    assert(io.sent[1].endpoint == Endpoint::v4(0xFFFFFFFFu, 62900));
+}
+
 int main() {
     test_config();
     test_discovery(0);
     test_discovery(46301);
     test_discovery(46320);
     test_pure_ipv6_alias_response();
+    test_manual_host_no_fanout();
     puts("Discovery port regression checks passed (direct, default override, custom override)");
 }

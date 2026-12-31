@@ -22,6 +22,11 @@ func TestLANSearch(t *testing.T) {
 	if err != nil || manual.Mode != "auto" || manual.HostAddress != "192.168.1.2" || manual.HostPort != 62056 {
 		t.Fatalf("manual %+v, %v", manual, err)
 	}
+	// A manual target keeps the original GUI behaviour: fanout off, so an
+	// unresolvable host is reported instead of broadcast to the subnet.
+	if manual.VlanBroadcastFanout {
+		t.Fatal("manual target kept broadcast fanout on")
+	}
 	host, err := buildLANConfig(true, true, "", nicSelection{})
 	if err != nil || host.Role != "host" || host.Mode != "auto" {
 		t.Fatalf("host %+v, %v", host, err)

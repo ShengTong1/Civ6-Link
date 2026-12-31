@@ -965,6 +965,91 @@ static void test_hook_init(const wchar_t *mode, const wchar_t *dll_path) {
     printf("PASS loaded DLL relay %ls: INIT without error while waiting, terminal ERROR on fault\n", mode);
 }
 
+/* P1-3 IPC-to-desktop chain: a cloud host's discovery-port bind rejection must
+ * reach the desktop through the shared-memory snapshot as a recoverable
+ * warning (non-empty last_error_msg), not vanish into a per-channel slot the
+ * cloud path ignores. */
+static void test_hook_bind_warning(const wchar_t *dll_path) {
+    WSADATA wsa;
+    assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    sockaddr_in discovery_addr, game_addr;
+    SOCKET sink = INVALID_SOCKET, probe = INVALID_SOCKET;
+    do {
+        if (sink != INVALID_SOCKET) closesocket(sink);
+        sink = bind_loopback(discovery_addr);
+    } while (ntohs(discovery_addr.sin_port) > 65436);
+    const unsigned base = ntohs(discovery_addr.sin_port);
+    do {
+        if (probe != INVALID_SOCKET) closesocket(probe);
+        probe = bind_loopback(game_addr);
+    } while (ntohs(game_addr.sin_port) >= base && ntohs(game_addr.sin_port) < base + kLocalDiscoveryPortCount);
+    const uint16_t game_port = ntohs(game_addr.sin_port);
+    closesocket(probe);
+
+    TestPipe pipe;
+    const auto filename = "cloud-native-bind-" + std::to_string(GetCurrentProcessId()) + ".json";
+    {
+        std::ofstream json(filename, std::ios::trunc);
+        assert(json.good());
+        json << R"({"transport":"cloud","role":"client","enable_engine_patch":false,"game_port":)" << game_port
+             << R"(,"discovery_port_base":)" << base << R"(,"relay_pipe":")" << pipe.cfg.pipe
+             << R"(","relay_generation":)" << pipe.cfg.generation << R"(,"relay_broker_pid":)" << pipe.cfg.broker_pid
+             << R"(,"relay_local_nonce":")";
+        constexpr char hex[] = "0123456789abcdef";
+        for (uint8_t b : pipe.cfg.nonce) json << hex[b >> 4] << hex[b & 15];
+        json << R"("})";
+    }
+    assert(SetEnvironmentVariableW(L"INJCIV6_CONFIG", utf8_to_wide(filename).c_str()));
+    const HMODULE dll = LoadLibraryW(dll_path);
+    assert(dll);
+    const auto unload = reinterpret_cast<DWORD(WINAPI *)(LPVOID)>(GetProcAddress(dll, "InjCiv6Unload"));
+    assert(unload);
+    pipe.connect();
+    verify_hello(pipe);
+
+    wchar_t mapping[64];
+    swprintf(mapping, 64, ICV6_SHM_NAME_FMT, GetCurrentProcessId());
+    HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, mapping);
+    assert(map);
+    const auto *state = static_cast<const ICV6State *>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(ICV6State)));
+    assert(state && state->abi_version == 3 && state->struct_size == sizeof(ICV6State));
+
+    pipe.send(header(RelayKind::Ready, 8), ready(2, 1));
+    wait_dll_state_without_error(state, ICV6_DLL_READY);
+
+    /* The cloud guest binds the unsupported discovery port (base+4): rejected.
+     * The search warning must reach the desktop via the IPC snapshot. */
+    sockaddr_in bad{};
+    bad.sin_family = AF_INET;
+    bad.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bad.sin_port = htons(static_cast<uint16_t>(base + 4));
+    SOCKET probe2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(probe2 != INVALID_SOCKET);
+    const int br = bind(probe2, reinterpret_cast<sockaddr *>(&bad), sizeof(bad));
+    closesocket(probe2);
+    assert(br == SOCKET_ERROR);
+
+    uint8_t st = 0;
+    bool has_error = false;
+    const uint64_t deadline = now_ms() + 4000;
+    do {
+        read_state(state, st, has_error);
+        if (!has_error) Sleep(10);
+    } while (!has_error && now_ms() < deadline);
+    assert(has_error);
+    assert(st != ICV6_DLL_ERROR); /* recoverable warning, not a terminal error */
+
+    UnmapViewOfFile(state);
+    CloseHandle(map);
+    closesocket(sink);
+    assert(unload(NULL) == 1);
+    assert(FreeLibrary(dll));
+    SetEnvironmentVariableW(L"INJCIV6_CONFIG", NULL);
+    DeleteFileW(utf8_to_wide(filename).c_str());
+    WSACleanup();
+    puts("PASS cloud guest discovery bind rejection reaches the desktop IPC");
+}
+
 int wmain(int argc, wchar_t **argv) {
     test_frame_and_config();
     test_discovery();
@@ -977,6 +1062,7 @@ int wmain(int argc, wchar_t **argv) {
         test_hook_init(argv[2], argv[3]);
     } else if (argc == 2) {
         test_hook(argv[1]);
+        test_hook_bind_warning(argv[1]);
     }
     puts("CLOUD TRANSPORT ALL PASS");
 }

@@ -45,6 +45,11 @@ struct EngineConfig {
     std::vector<uint32_t> bcast_v4;  /* directed broadcast addresses, BE u32 */
     bool drop_direct = false;
     bool block_p2p = false;
+    /* manual_host marks a client session that configured a specific host
+     * (host_address set) rather than subnet/limited-broadcast search. When the
+     * manual host has no reachable endpoint, discovery must not fan out and
+     * must be consumed with a reported error instead of passing through. */
+    bool manual_host = false;
 };
 
 class EngineIO {
@@ -55,6 +60,10 @@ public:
     virtual uint64_t rand64() = 0;
     /* VIP 0 clears all queued virtual deliveries. */
     virtual void discard_virtual(Vip vip) { (void)vip; }
+    /* Report a recoverable per-channel warning to the hook layer (no-op by
+     * default). Used when a manually configured host has no reachable endpoint
+     * so the desktop sees the failure instead of a silent broadcast. */
+    virtual void report_channel_error(ChanKind kind, const char *message) { (void)kind; (void)message; }
 };
 
 struct EngineStats {
@@ -272,6 +281,9 @@ private:
 
     /* client */
     std::vector<HostCandidate> cands_;
+    /* True after the manual-host discovery failure was reported for the
+     * current unresolved episode; cleared by recovery or a target change. */
+    bool manual_reported_ = false;
     bool host_selected_ = false;
     Endpoint host_ep_, relay_resume_host_;
     Vip relay_resume_present_ = kHostVip;

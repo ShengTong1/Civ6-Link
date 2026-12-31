@@ -3,6 +3,7 @@ package ui
 import (
 	"civlink/core/inject"
 	"civlink/core/ipc"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,10 +12,34 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// jsonWithForeign marshals c and adds the given extra top-level fields so a
+// test can place an unmodeled field (e.g. debug_block_p2p) on disk the way an
+// external editor would.
+func jsonWithForeign(c inject.Config, extra map[string]any) []byte {
+	var m map[string]any
+	b, _ := json.Marshal(c)
+	if err := json.Unmarshal(b, &m); err != nil {
+		panic(err)
+	}
+	for k, v := range extra {
+		m[k] = v
+	}
+	out, _ := json.MarshalIndent(m, "", "  ")
+	return append(out, '\n')
+}
+
+func newReloadSession(t *testing.T, c inject.Config) *playSession {
+	return &playSession{
+		request: startRequest{direct: c},
+		game:    inject.Game{Exe: filepath.Join(t.TempDir(), "dummy.exe")},
+		process: windows.CurrentProcess(),
+	}
+}
+
 func TestReloadSnapshotOwnership(t *testing.T) {
 	c := inject.DefaultConfig()
 	c.Role = "host"
-	s := playSession{request: startRequest{direct: c}, game: inject.Game{Exe: filepath.Join(t.TempDir(), "dummy.exe")}, process: windows.CurrentProcess()}
+	s := newReloadSession(t, c)
 	path := inject.ConfigPath(s.game.Exe)
 	if err := inject.WriteConfig(path, c); err != nil {
 		t.Fatal(err)
@@ -33,6 +58,189 @@ func TestReloadSnapshotOwnership(t *testing.T) {
 	s.request.cloud = true
 	if err = s.writeDirect(next); err == nil {
 		t.Fatal("cloud session accepted direct update")
+	}
+}
+
+// TestAuditForeignField reproduces the round-3 audit P1-1 case: a foreign
+// field (debug_block_p2p) placed on disk by an external editor must survive a
+// hot reload even though the in-memory Go Config does not model it.
+func TestAuditForeignField(t *testing.T) {
+	c := inject.DefaultConfig()
+	c.Role = "host"
+	s := newReloadSession(t, c)
+	path := inject.ConfigPath(s.game.Exe)
+	if err := os.WriteFile(path, jsonWithForeign(c, map[string]any{"debug_block_p2p": true}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next, err := (playOptions{Log: 3}).reload(c, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeDirect(next); err != nil {
+		t.Fatal(err)
+	}
+	var read map[string]any
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &read); err != nil {
+		t.Fatal(err)
+	}
+	if dbp, ok := read["debug_block_p2p"]; !ok || dbp != true {
+		t.Fatalf("foreign field debug_block_p2p lost after reload: %v", read)
+	}
+	if read["config_seq"].(float64) != float64(next.ConfigSeq) {
+		t.Fatalf("config_seq not updated: %v", read)
+	}
+}
+
+// TestReloadPreservesForeignFieldsOnSubsequentWrites verifies a foreign field
+// survives across multiple reloads once the session owns the config.
+func TestReloadPreservesForeignFieldsOnSubsequentWrites(t *testing.T) {
+	c := inject.DefaultConfig()
+	c.Role = "client"
+	c.HostAddress = "192.168.1.5"
+	c.HostPort = 62056
+	s := newReloadSession(t, c)
+	path := inject.ConfigPath(s.game.Exe)
+	if err := os.WriteFile(path, jsonWithForeign(c, map[string]any{"debug_drop_direct": true}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next, err := (playOptions{Log: 3}).reload(c, "192.168.1.5", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeDirect(next); err != nil {
+		t.Fatal(err)
+	}
+	s.request.direct = next
+	next2, err := (playOptions{Log: 1}).reload(next, "192.168.1.9", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeDirect(next2); err != nil {
+		t.Fatal(err)
+	}
+	s.request.direct = next2
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var read map[string]any
+	if err := json.Unmarshal(b, &read); err != nil {
+		t.Fatal(err)
+	}
+	if ddd, ok := read["debug_drop_direct"]; !ok || ddd != true {
+		t.Fatalf("foreign field debug_drop_direct lost across reloads: %v", read)
+	}
+	if read["host_address"] != "192.168.1.9" {
+		t.Fatalf("host_address not updated: %v", read)
+	}
+}
+
+// TestReloadRejectsOmittedDefaultField verifies the raw-digest ownership check
+// catches an external program dropping a default field (a change the modeled
+// comparison alone cannot see because the default value matches).
+func TestReloadRejectsOmittedDefaultField(t *testing.T) {
+	c := inject.DefaultConfig()
+	c.Role = "host"
+	s := newReloadSession(t, c)
+	path := inject.ConfigPath(s.game.Exe)
+	if err := os.WriteFile(path, jsonWithForeign(c, nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next, err := (playOptions{Log: 3}).reload(c, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeDirect(next); err != nil {
+		t.Fatal(err)
+	}
+	s.request.direct = next
+	var m map[string]any
+	b, _ := os.ReadFile(path)
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, "enable_p2p")
+	out, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(path, append(out, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next2, err := (playOptions{Log: 2}).reload(next, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeDirect(next2); err == nil {
+		t.Fatal("expected rejection after a default field was dropped externally")
+	}
+}
+
+// TestReloadRejectsReplacedFile verifies a full replacement of the config file
+// (even with identical modeled fields) is detected via the raw digest.
+func TestReloadRejectsReplacedFile(t *testing.T) {
+	c := inject.DefaultConfig()
+	c.Role = "host"
+	s := newReloadSession(t, c)
+	path := inject.ConfigPath(s.game.Exe)
+	if err := os.WriteFile(path, jsonWithForeign(c, nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next, err := (playOptions{Log: 3}).reload(c, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeDirect(next); err != nil {
+		t.Fatal(err)
+	}
+	s.request.direct = next
+	if err := os.WriteFile(path, jsonWithForeign(next, map[string]any{"debug_drop_direct": true}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next2, err := (playOptions{Log: 2}).reload(next, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeDirect(next2); err == nil {
+		t.Fatal("expected rejection after the file was replaced externally")
+	}
+}
+
+// TestWriteConfigRecordsDigest verifies the new-session takeover path writes
+// the merged config (foreign fields kept) and records the digest of exactly
+// what it wrote, so the next hot reload accepts the untouched file.
+func TestWriteConfigRecordsDigest(t *testing.T) {
+	c := inject.DefaultConfig()
+	c.Role = "host"
+	s := newReloadSession(t, c)
+	path := inject.ConfigPath(s.game.Exe)
+	if err := os.WriteFile(path, jsonWithForeign(c, map[string]any{"debug_block_p2p": true}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	onDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.configDigest != inject.RawDigest(onDisk) {
+		t.Fatal("digest does not describe the written bytes")
+	}
+	var read map[string]any
+	if err := json.Unmarshal(onDisk, &read); err != nil {
+		t.Fatal(err)
+	}
+	if read["debug_block_p2p"] != true {
+		t.Fatalf("takeover dropped the foreign field: %v", read)
+	}
+	next, err := (playOptions{Log: 3}).reload(c, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeDirect(next); err != nil {
+		t.Fatalf("reload rejected its own untouched config: %v", err)
 	}
 }
 
@@ -110,7 +318,7 @@ func TestLiveTarget(t *testing.T) {
 		t.Fatal(next, err)
 	}
 	next, err = o.reload(next, "192.168.1.5", false)
-	if err != nil || next.Mode != "auto" {
+	if err != nil || next.Mode != "auto" || next.VlanBroadcastFanout {
 		t.Fatal(next, err)
 	}
 	if _, err = o.reload(c, "", false); err == nil {

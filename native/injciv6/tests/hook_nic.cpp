@@ -346,6 +346,107 @@ int main() {
         g_cloud = false;
     }
 
+    /* ---- P1-3: a cloud host/guest discovery-port bind rejection is published ---- */
+    {
+        g_cloud = true;
+        g_disc_base = 62900;
+        sockaddr_in bind_addr{};
+        bind_addr.sin_family = AF_INET;
+        bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind_addr.sin_port = htons(62904); /* +4 beyond the four discovery channels */
+        g_role = ICV6_ROLE_HOST;
+        clear_channel_error(CHAN_GAME);
+        clear_channel_error(CHAN_LOBBY_HOST);
+        clear_channel_error(CHAN_LOBBY_CLIENT);
+        SOCKET probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        check(d_bind(probe, (sockaddr *)&bind_addr, sizeof(bind_addr)) == SOCKET_ERROR &&
+              WSAGetLastError() == WSAEOPNOTSUPP, "host cloud 62904 bind rejected");
+        check(!g_lobby_error.empty(), "host lobby warning recorded");
+        check(!cloud_warning_text().empty(), "host bind rejection published to IPC");
+        d_closesocket(probe);
+        g_role = ICV6_ROLE_CLIENT;
+        clear_channel_error(CHAN_LOBBY_HOST);
+        clear_channel_error(CHAN_LOBBY_CLIENT);
+        SOCKET probe2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        check(d_bind(probe2, (sockaddr *)&bind_addr, sizeof(bind_addr)) == SOCKET_ERROR &&
+              WSAGetLastError() == WSAEOPNOTSUPP, "guest cloud 62904 bind rejected");
+        check(!g_cloud_error.empty(), "guest search warning recorded");
+        check(!cloud_warning_text().empty(), "guest bind rejection published to IPC");
+        d_closesocket(probe2);
+        clear_channel_error(CHAN_LOBBY_CLIENT);
+        /* A cloud game-send failure and the per-channel recovery rules. */
+        channel_error(CHAN_GAME, "game send failed");
+        channel_error(CHAN_LOBBY_HOST, "host lobby failed");
+        check(cloud_warning_text().find("game send failed") != std::string::npos,
+              "cloud warning aggregates the game failure");
+        clear_channel_error(CHAN_GAME);
+        check(cloud_warning_text().find("host lobby failed") != std::string::npos,
+              "recovering the game keeps the host lobby warning");
+        clear_channel_error(CHAN_LOBBY_HOST);
+        check(cloud_warning_text().empty(), "all cloud warnings cleared");
+        g_cloud = false;
+    }
+
+    /* ---- P1-2: manual host without a reachable endpoint must not fan out ---- */
+    {
+        const bool saved_pinned = g_nic_pinned; /* earlier blocks pinned the loopback NIC */
+        g_nic_pinned = false;                   /* this block exercises the auto-NIC send path */
+        EngineConfig cfg;
+        cfg.role = ICV6_ROLE_CLIENT;
+        cfg.mode = ICV6_MODE_AUTO;
+        cfg.fanout = true;
+        cfg.manual_host = true; /* host_address configured, resolution produced no endpoint */
+        cfg.bcast_v4 = {0xc00002ff};
+        cfg.host_eps = {};
+        engine.set_config(cfg);
+        static unsigned manual_attempts;
+        manual_attempts = 0;
+        o_sendto = [](SOCKET, const char *, int, int, const sockaddr *, int) -> int {
+            ++manual_attempts;
+            return 1;
+        };
+        SOCKET search = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        check(register_socket(search, CHAN_LOBBY_CLIENT, 0) != nullptr, "register manual discovery test");
+        clear_channel_error(CHAN_LOBBY_CLIENT);
+        sockaddr_in bcast{};
+        bcast.sin_family = AF_INET;
+        bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+        bcast.sin_port = htons(g_disc_base.load());
+        check(d_sendto(search, discovery, sizeof(discovery), 0, (sockaddr *)&bcast, sizeof(bcast)) == sizeof(discovery),
+              "manual unresolved discovery consumed, no raw fallback");
+        check(manual_attempts == 0, "manual unresolved host sends no directed/limited broadcast");
+        check(!direct_warning().empty(), "manual unresolved host reports an error");
+        /* Switch to an explicit IPv4 target: the old queued raw copies (if any)
+         * are retired, so no 4-byte packet reaches the old broadcast later. */
+        cfg.host_eps = {Endpoint::v4(inet_addr("192.168.1.9"), cfg.host_port)};
+        engine.set_config(cfg);
+        engine.tick(now_ms() + 300);
+        check(manual_attempts == 0, "no stale 4-byte packet to old broadcast after target switch");
+        /* Recovery: once the target resolves again, the discovery request goes
+         * to the resolved host (not to the broadcast) and the unresolved
+         * warning is cleared. */
+        clear_channel_error(CHAN_LOBBY_CLIENT);
+        static unsigned resolved_sends;
+        resolved_sends = 0;
+        o_sendto = [](SOCKET, const char *, int len, int, const sockaddr *, int) -> int {
+            ++resolved_sends;
+            return len;
+        };
+        sockaddr_in bcast2{};
+        bcast2.sin_family = AF_INET;
+        bcast2.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+        bcast2.sin_port = htons(g_disc_base.load());
+        const int send_rc = d_sendto(search, discovery, sizeof(discovery), 0, (sockaddr *)&bcast2, sizeof(bcast2));
+        check(send_rc == sizeof(discovery) && resolved_sends >= 1, "resolved target sends the discovery request");
+        engine.tick(now_ms() + 400);
+        check(direct_warning().empty(), "resolved manual host clears the unresolved warning");
+        d_closesocket(search);
+        o_sendto = raw_sendto;
+        engine.set_config(EngineConfig{});
+        clear_channel_error(CHAN_LOBBY_CLIENT);
+        g_nic_pinned = saved_pinned;
+    }
+
     WSACleanup();
     printf("Hook NIC regression passed (%u checks)\n", checks);
 }

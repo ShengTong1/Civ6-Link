@@ -337,17 +337,127 @@ func WriteConfig(path string, c Config) error {
 	return WriteConfigBytes(path, append(b, '\n'))
 }
 
-// WriteConfigBytes atomically writes configuration bytes.
+// WriteConfigBytes atomically writes configuration bytes using a unique
+// temporary file in the same directory. Each caller gets its own temp path so
+// concurrent writers never share a single ".tmp" name and clobber each other.
+// The destination is replaced via rename only after the temp file is fully
+// written; if the rename fails the previous file is left intact.
 func WriteConfigBytes(path string, b []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	tmp := f.Name()
+	cleanup := func() {
+		f.Close()
+		os.Remove(tmp)
+	}
+	if _, err = f.Write(b); err != nil {
+		cleanup()
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err = f.Close(); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return nil
+	// On Windows, replacing the destination can transiently fail with a sharing
+	// violation when another writer (or the DLL's watcher) holds it open during
+	// its own rename. Retry a few times before giving up; the destination is
+	// only replaced once a rename succeeds, so a persistent failure leaves the
+	// old file intact.
+	var renameErr error
+	for attempt := 0; attempt < 40; attempt++ {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			return nil
+		}
+		if !isTransientRenameError(renameErr) {
+			break
+		}
+		time.Sleep(time.Duration(1+attempt) * time.Millisecond)
+	}
+	os.Remove(tmp)
+	return renameErr
+}
+
+// isTransientRenameError reports whether a rename failure is a Windows sharing
+// violation that a short retry can resolve.
+func isTransientRenameError(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
+}
+
+// configModeledKeys is the set of top-level JSON keys this package models in
+// Config. Any other top-level key the DLL's parser accepts (for example
+// debug_block_p2p and debug_drop_direct) is preserved across a rewrite so the
+// desktop never silently drops an external config option it does not know.
+var configModeledKeys = map[string]bool{
+	"version": true, "role": true, "mode": true, "host_address": true,
+	"host_port": true, "game_port": true, "discovery_port_base": true,
+	"bridge_discovery_base": true, "enable_p2p": true, "enable_engine_patch": true,
+	"vlan_broadcast_fanout": true, "mtu_clamp_1200": true, "log_level": true,
+	"config_seq": true, "nic_policy": true, "nic_adapter_id": true,
+	"nic_ipv4": true, "nic_ipv6": true, "transport": true, "relay_pipe": true,
+	"relay_local_nonce": true, "relay_generation": true, "relay_broker_pid": true,
+}
+
+// RawDigest returns a stable SHA-256 digest (hex, lower case) of raw config
+// bytes, used to detect that an externally modified config no longer matches
+// what this session wrote.
+func RawDigest(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// ReadConfigRaw returns the raw bytes of the config file at path without any
+// decoding, so unmodeled fields and the exact serialized form can be inspected.
+func ReadConfigRaw(path string) ([]byte, error) {
+	return os.ReadFile(path)
+}
+
+// ConfigRawFrom serializes cfg and re-appends any top-level fields that are
+// present in oldRaw but not modeled by Config (for example debug_block_p2p and
+// debug_drop_direct), so a rewrite preserves the DLL's externally supported
+// options instead of silently dropping them. An empty oldRaw yields the plain
+// serialization of cfg. The trailing newline matches WriteConfig's output.
+func ConfigRawFrom(cfg Config, oldRaw []byte) ([]byte, error) {
+	if cfg.Version == 0 {
+		cfg.Version = 2
+	}
+	modeled, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	// Fast path: nothing to preserve.
+	if len(oldRaw) == 0 {
+		return append(modeled, '\n'), nil
+	}
+	var old map[string]json.RawMessage
+	if err := json.Unmarshal(oldRaw, &old); err != nil {
+		return nil, fmt.Errorf("解析现有配置失败: %w", err)
+	}
+	var fresh map[string]json.RawMessage
+	if err := json.Unmarshal(modeled, &fresh); err != nil {
+		return nil, err
+	}
+	for k, v := range old {
+		if configModeledKeys[k] {
+			continue
+		}
+		if _, exists := fresh[k]; !exists {
+			fresh[k] = v
+		}
+	}
+	out, err := json.MarshalIndent(fresh, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
 }
 
 // ReadConfig loads an existing config on top of the defaults.

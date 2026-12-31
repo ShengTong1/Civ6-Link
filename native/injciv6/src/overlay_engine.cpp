@@ -56,13 +56,21 @@ OverlayEngine::OverlayEngine(EngineIO *io) : io_(io) {
     if (nonce_ == 0) nonce_ = 0x1C76C1C76ULL;
 }
 
+/* Endpoint lists are ordered (first reachable address wins); a different order
+ * is a different target and must retire the delayed raw copies too. */
+static bool same_endpoints(const std::vector<Endpoint> &a, const std::vector<Endpoint> &b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
 void OverlayEngine::set_config(const EngineConfig &cfg) {
     CsGuard g(cs_);
-    bool hosts_changed = cfg.host_eps.size() != cfg_.host_eps.size();
-    for (size_t i = 0; !hosts_changed && i < cfg.host_eps.size(); i++)
-        hosts_changed = cfg.host_eps[i] != cfg_.host_eps[i];
+    const bool hosts_changed = !same_endpoints(cfg.host_eps, cfg_.host_eps);
     const bool transport_changed = cfg_.cloud != cfg.cloud;
     const bool role_changed = cfg_.role != cfg.role;
+    const bool mode_changed = cfg_.mode != cfg.mode;
     cfg_ = cfg;
     if (cfg_.cloud) {
         cfg_.enable_p2p = false;
@@ -75,7 +83,12 @@ void OverlayEngine::set_config(const EngineConfig &cfg) {
         clear_relay_session();
         game_role_ = cfg_.role;
     }
-    if (hosts_changed) {
+    if (hosts_changed || mode_changed) {
+        /* The target or mode changed: retire delayed raw copies still destined
+         * for the old host/broadcast target so a reload never replays stale
+         * 4-byte lobby packets to a previous address. */
+        delayed_.clear();
+        manual_reported_ = false;
         /* forget discovered candidates that are not the active host, the new
          * address gets the canonical 169.254.254.1 presentation */
         std::vector<HostCandidate> keep;
@@ -1511,7 +1524,11 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
         }
         handled = true;
     }
-    bool fan = cfg_.mode == ICV6_MODE_VLAN_BROADCAST || (cfg_.host_eps.empty() && cfg_.fanout);
+    /* A manually configured host with no reachable endpoint must not fan out to
+     * the subnet/limited broadcast: consume the discovery request and report an
+     * error instead (active search mode keeps fanout). */
+    const bool manual_stale = cfg_.manual_host && cfg_.host_eps.empty();
+    bool fan = cfg_.mode == ICV6_MODE_VLAN_BROADCAST || (cfg_.host_eps.empty() && cfg_.fanout && !cfg_.manual_host);
     if (fan) {
         if (idx < 10) {
             std::vector<uint32_t> targets = cfg_.bcast_v4;
@@ -1528,7 +1545,20 @@ SendResult OverlayEngine::client_lobby_send(int chan, const Endpoint &to, const 
         } else if (!handled) {
             return SR_PASSTHROUGH; /* plain broadcast for the rest of the range */
         }
+    } else if (manual_stale) {
+        /* No silent broadcast and no raw fallback: consume the discovery
+         * request. Report the failure once per episode so a game retrying
+         * every 250 ms does not republish the same warning on each tick. */
+        stats_.dropped++;
+        if (!manual_reported_) {
+            manual_reported_ = true;
+            io_->report_channel_error(CHAN_LOBBY_CLIENT, "手填房主无法解析或没有可用地址，请核对地址后再试");
+        }
+        return SR_DROPPED;
     }
+    /* A reachable target (direct send or active search fanout) ends the
+     * manual-unresolved episode and clears its warning. */
+    manual_reported_ = false;
     if (!handled) return SR_PASSTHROUGH;
     return sent ? SR_HANDLED : SR_DROPPED;
 }

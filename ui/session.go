@@ -40,6 +40,12 @@ type playSession struct {
 	bridgeDone   chan struct{}
 	bridgeErr    error
 	retry        bool
+	// configDigest is the SHA-256 of the raw config bytes this session last
+	// wrote to the game config path. A mismatch on reload means the file was
+	// changed by another program (including an unmodeled field or a full
+	// replacement), so the rewrite must be rejected rather than silently
+	// overwritten. Empty means the session has not written the config yet.
+	configDigest string
 }
 
 type playIssue struct {
@@ -138,6 +144,10 @@ func buildLANConfig(host, search bool, input string, sel nicSelection) (inject.C
 			return cfg, errors.New("请粘贴房主发来的地址或地址邀请码。")
 		}
 		cfg.Role, cfg.HostAddress, cfg.HostPort = "client", target.Host, uint16(target.Port)
+		// Manual target: do not fan out to the whole subnet/limited broadcast.
+		// Discovery must go only to the configured host; if it cannot resolve
+		// the DLL reports the failure instead of broadcasting.
+		cfg.VlanBroadcastFanout = false
 	}
 	applyNICToInjectConfig(&cfg, sel)
 	return cfg, cfg.Validate()
@@ -452,7 +462,7 @@ func (s *playSession) attachGame(parent context.Context, game inject.Game) error
 		cfg, err = s.prepareBridge(parent, game)
 	}
 	if err == nil {
-		err = inject.WriteConfig(inject.ConfigPath(game.Exe), cfg)
+		err = s.writeConfig(cfg)
 	}
 	if err != nil {
 		s.closeBridge()
