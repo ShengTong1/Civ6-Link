@@ -134,19 +134,54 @@ static uint64_t g_relay_generation = 0;
 static bool g_relay_started = false;
 static uint16_t g_active_relay_disc_base = 0;
 static std::atomic<int> g_cloud_state{ICV6_DLL_INIT};
+enum RelayWait { RELAY_WAIT_NONE = 0, RELAY_WAIT_READY, RELAY_WAIT_FAILED };
+static std::atomic<int> g_relay_wait{RELAY_WAIT_NONE}; /* changed under g_relay_dispatch_lock */
+static uint64_t g_relay_wait_since = 0;                /* when the Ready wait started */
+/* The relay transport gives the broker kFrameMs (5 s) to complete the pipe
+ * handshake; Ready over the ready pipe then arrives promptly. */
+static const uint64_t kRelayReadyTimeoutMs = 6000;
 
 /* config / status (g_cfg_cs) */
 static CritSec g_cfg_cs;
 static CritSec g_channel_cs; // serialize open and close outside registry and policy locks
-static std::string g_game_error, g_lobby_error; // guarded by g_cfg_cs
+/* Per-channel failures guarded by g_cfg_cs: the game channel, the host lobby
+ * channel, the searching/other lobby sockets and cloud relay send errors. Each
+ * belongs to the channel that raised it, is cleared when that kind is
+ * (re)opened successfully or when it sends successfully again, and is a
+ * recoverable warning: it never turns the DLL state into ERROR. */
+static std::string g_game_error, g_lobby_error, g_cloud_error;
+
+/* Completion callbacks queued with QueueUserAPC by a detour. The context and
+ * the callback outlive the detour, so every queued callback is counted in
+ * g_apc_refs and, inside the DLL, also holds a loader reference until it has
+ * run. Unload waits for the count to reach zero and refuses while non-zero. */
+static std::atomic<long> g_apc_refs{0};
+static HMODULE g_module = NULL; /* this DLL, resolved once by the runtime thread */
+
+/* Records the last failure of one channel kind and publishes it without
+ * touching terminal state. */
 static void channel_error(ChanKind kind, const char *message) {
     CsGuard policy(g_cfg_cs);
-    (kind == CHAN_GAME ? g_game_error : g_lobby_error) = message;
+    if (kind == CHAN_GAME) g_game_error = message;
+    else if (kind == CHAN_LOBBY_HOST) g_lobby_error = message;
+    else g_cloud_error = message;
     g_ipc_dirty = true;
+}
+/* message == NULL clears every channel warning of that kind. */
+static void clear_channel_error(ChanKind kind) {
+    CsGuard policy(g_cfg_cs);
+    if (kind == CHAN_GAME) g_game_error.clear();
+    else if (kind == CHAN_LOBBY_HOST) g_lobby_error.clear();
+    else g_cloud_error.clear();
+    g_ipc_dirty = true;
+}
+static bool cloud_warning() {
+    CsGuard policy(g_cfg_cs);
+    return !g_cloud_error.empty();
 }
 static Config g_cfg;
 static EngineConfig g_ecfg;
-static std::string g_last_error;
+static std::string g_last_error; /* terminal failures only: never a waiting note */
 static uint32_t g_reload_count = 0;
 static bool g_config_error = false;
 static bool g_resolve_failed = false;
@@ -349,7 +384,15 @@ public:
             const int index = static_cast<int>(to.port) - g_disc_base.load();
             if (ms->kind != CHAN_GAME && (index < 0 || index >= kBridgeDiscoveryPortCount)) return false;
             const uint8_t channel = ms->kind == CHAN_GAME ? 0 : static_cast<uint8_t>(index + 1);
-            return g_relay->send(to.relay_peer_id, channel, data, len);
+            const bool ok = g_relay->send(to.relay_peer_id, channel, data, len);
+            /* A successful cloud send means the relay path works again. */
+            if (ok) {
+                clear_channel_error(ms->kind);
+                clear_channel_error(CHAN_LOBBY_CLIENT);
+            } else {
+                channel_error(ms->kind, "云中继发送失败，请检查服务器连接");
+            }
+            return ok;
         }
         if (to.is_relay()) return false;
         SOCKET sock = INVALID_SOCKET;
@@ -389,6 +432,7 @@ public:
             }
             return false;
         }
+        clear_channel_error(ms->kind); /* a successful send ends that channel's warning */
         return true;
     }
 
@@ -487,7 +531,8 @@ static MSPtr register_socket(SOCKET s, ChanKind kind, uint16_t port) {
         g_reg_count = (int)g_by_chan.size();
     }
     g_engine->open_channel(ms->chan, kind, port, now_ms(), direct);
-    channel_error(kind, "");
+    /* Opening a channel of this kind ends its previous warning. */
+    clear_channel_error(kind);
     const char *kn = kind == CHAN_GAME ? "game" : (kind == CHAN_LOBBY_HOST ? "lobby-host" : "lobby-search");
     LOGI("hook: managing %s socket %llu (port %u, channel %d, IPv6 %s)", kn, (unsigned long long)s, port, ms->chan,
          ms->s6.load() != INVALID_SOCKET ? "yes" : "no");
@@ -585,6 +630,13 @@ static Route route_send(SOCKET s, const sockaddr *to, int tolen, const uint8_t *
         if (channel_blocked(*ms)) return ROUTE_DENIED;
     }
     SendResult r = g_engine->on_game_send(ms->chan, dst, data, len, now_ms());
+    /* An overlay-managed send that the engine accepted ends the warnings of
+     * the channel that sent it and of the game traffic it answered. */
+    if (r == SR_HANDLED) {
+        clear_channel_error(ms->kind);
+        if (ms->kind == CHAN_LOBBY_HOST) clear_channel_error(CHAN_LOBBY_CLIENT);
+        else if (ms->kind == CHAN_LOBBY_CLIENT) clear_channel_error(CHAN_LOBBY_HOST);
+    }
     return r == SR_PASSTHROUGH ? ROUTE_SYSTEM : ROUTE_HANDLED;
 }
 
@@ -682,12 +734,19 @@ struct ApcCtx {
     LPWSAOVERLAPPED ov;
     DWORD bytes;
     DWORD flags;
+    HMODULE self; /* loader reference held while queued, released after the callback runs */
 };
 
+/* Runs on the calling thread at its next alertable wait, possibly long after
+ * the detour returned and after unload refused to proceed. Each queued context
+ * is counted in g_apc_refs and holds a loader reference until it has run. */
 static void CALLBACK apc_thunk(ULONG_PTR p) {
     ApcCtx *c = (ApcCtx *)p;
     c->routine(0, c->bytes, c->ov, c->flags);
+    HMODULE self = c->self;
     delete c;
+    g_apc_refs.fetch_sub(1, std::memory_order_acq_rel);
+    if (self) FreeLibraryAndExitThread(self, 0);
 }
 
 static void complete_overlapped(LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE routine, DWORD bytes,
@@ -698,8 +757,18 @@ static void complete_overlapped(LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_R
         if (ov->hEvent) SetEvent(ov->hEvent);
     }
     if (routine) {
-        ApcCtx *c = new ApcCtx{routine, ov, bytes, flags};
-        if (!QueueUserAPC(apc_thunk, GetCurrentThread(), (ULONG_PTR)c)) delete c;
+        /* A plain loader reference (a PIN would never be released) held until
+         * apc_thunk has run, so the queued callback cannot land in unmapped
+         * code even if the injector drops its own reference. */
+        HMODULE self = NULL;
+        if (g_module) GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)apc_thunk, &self);
+        ApcCtx *c = new ApcCtx{routine, ov, bytes, flags, self};
+        g_apc_refs.fetch_add(1, std::memory_order_acq_rel);
+        if (!QueueUserAPC(apc_thunk, GetCurrentThread(), (ULONG_PTR)c)) {
+            delete c;
+            g_apc_refs.fetch_sub(1, std::memory_order_acq_rel);
+            if (self) FreeLibrary(self);
+        }
     }
 }
 
@@ -1108,6 +1177,7 @@ static bool resolve_originals() {
 
 static bool install_hooks() {
     HMODULE ws2 = GetModuleHandleW(L"ws2_32.dll");
+    if (!ws2) return false;
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
         LOGE("hook: MinHook init failed: %s", MH_StatusToString(st));
@@ -1144,21 +1214,33 @@ static bool install_hooks() {
     return true;
 }
 
-static void drain_hooks() {
+/* Disables the Winsock detours and waits a bounded time for threads still
+ * inside a detour and for completion callbacks queued with QueueUserAPC.
+ * Returns true when both are drained and the MinHook engine can be torn down;
+ * false when pending asynchronous work remains, in which case nothing is
+ * released (g_mh_initialized and the trampolines stay valid) so the runtime
+ * keeps running and a later unload can retry. */
+static bool drain_hooks(DWORD timeout_ms) {
     g_hooks_on = false;
-    if (!g_mh_initialized) return;
+    if (!g_mh_initialized) return g_apc_refs.load(std::memory_order_acquire) == 0;
     while (MH_DisableHook(MH_ALL_HOOKS) != MH_OK) {
         LOGE("hook: disable failed, retaining runtime for retry");
         Sleep(1000);
     }
     /* wait for threads still running inside a detour (blocking calls bail out on g_stop) */
+    const uint64_t start = now_ms();
     for (int round = 0; round < 2; round++) {
-        uint64_t start = now_ms();
-        while (g_inflight.load() > 0 && now_ms() - start < 5000) Sleep(2);
+        while (g_inflight.load() > 0 && now_ms() - start < timeout_ms) Sleep(2);
         Sleep(20);
     }
-    if (g_inflight.load() > 0) LOGE("hook: calls still in flight, retaining runtime until drained; retry unload");
-    while (g_inflight.load() > 0) Sleep(20);
+    /* Queued completion callbacks and their heap contexts: the calling thread
+     * runs them at its next alertable wait, which may be later than unload. */
+    while (g_apc_refs.load(std::memory_order_acquire) > 0 && now_ms() - start < timeout_ms) Sleep(2);
+    const long calls = g_inflight.load(std::memory_order_acquire);
+    const long apcs = g_apc_refs.load(std::memory_order_acquire);
+    if (calls > 0) LOGE("hook: %ld calls still in flight, retaining runtime until drained; retry unload", calls);
+    if (apcs > 0) LOGE("hook: %ld queued completion callbacks still pending, retaining runtime; retry unload", apcs);
+    return calls == 0 && apcs == 0;
 }
 
 static void remove_hooks() {
@@ -1327,6 +1409,13 @@ static void reload_config(bool is_reload) {
         c.bridge_discovery_base = 0;
         g_cloud = true;
     }
+    if (!c.cloud) {
+        /* Cloud relay failures from an earlier session are not terminal
+         * errors of the direct session that started after them. */
+        CsGuard g(g_cfg_cs);
+        g_cloud_error.clear();
+        if (g_cloud_state.load() == ICV6_DLL_ERROR) g_cloud_state = ICV6_DLL_INIT;
+    }
     if (!err.empty()) LOGE("config: %s", err.c_str());
 
     /* Resolve the NIC policy. auto -> no constraint. pinned -> strict; a
@@ -1387,6 +1476,7 @@ static void reload_config(bool is_reload) {
                             c.discovery_port_base == g_active_relay_disc_base;
     if (c.cloud && !keep_relay) {
         g_cloud_state = ICV6_DLL_ERROR;
+        g_relay_wait = RELAY_WAIT_NONE;
         g_engine->relay_disconnected();
         g_relay->stop();
         g_active_relay = {};
@@ -1404,16 +1494,16 @@ static void reload_config(bool is_reload) {
                     g_active_relay_role = c.role;
                     g_active_relay_disc_base = c.discovery_port_base;
                     g_cloud_state = ICV6_DLL_INIT;
+                    g_relay_wait = RELAY_WAIT_READY;
+                    g_relay_wait_since = now_ms();
                     g_relay_generation = c.relay.generation;
                     g_relay_started = true;
-                    rerr = "Waiting for cloud relay Ready";
+                    /* A normal wait stays in INIT with no error text: the broker
+                     * may take seconds to answer Ready. */
                 } else {
                     err = "Could not start cloud relay pipe worker";
                 }
             }
-        } else {
-            CsGuard g(g_cfg_cs);
-            rerr = g_last_error;
         }
     }
     const bool cfg_err = !err.empty();
@@ -1427,7 +1517,11 @@ static void reload_config(bool is_reload) {
         if (nic_failed) {
             g_last_error = "网卡固定失败: " + nic_err;
         } else {
-            g_last_error = cfg_err ? ("配置文件错误: " + err) : ((c.cloud || !rok) ? rerr : std::string());
+            g_last_error = cfg_err ? ("配置文件错误: " + err) : (!rok ? rerr : std::string());
+        }
+        if (!cfg_err && !nic_failed && c.cloud && !keep_relay) {
+            /* A new relay session starts from a clean cloud error channel. */
+            g_cloud_error.clear();
         }
         if (retired_channels && g_last_error.empty())
             g_last_error = "NIC policy changed; restart the game to reopen the managed sockets";
@@ -1479,11 +1573,15 @@ static void re_resolve_host() {
         CsGuard g(g_cfg_cs);
         if (!ok) {
             g_resolve_failed = true;
-            g_last_error = err;
+            /* Transient: the next lookup may succeed, so it is a flag plus a
+             * warning text, never g_last_error (which holds terminal errors). */
+            g_lobby_error = err;
+            g_ipc_dirty = true;
             if (!pinned || g_ecfg.host_eps.empty()) return;
         } else {
-            if (g_resolve_failed) g_last_error.clear();
+            if (g_resolve_failed) g_lobby_error.clear();
             g_resolve_failed = false;
+            g_ipc_dirty = true;
             if (hosts == g_ecfg.host_eps) return;
         }
         g_ecfg.host_eps = hosts;
@@ -1501,7 +1599,7 @@ static void publish_ipc() {
     EngineSnapshot snap;
     g_engine->snapshot(snap, now);
     Config c;
-    std::string last_err;
+    std::string last_err, warning_msg;
     uint32_t reloads;
     bool cfg_err, res_fail;
     bool nic_pinned = false, nic_failed = false;
@@ -1509,8 +1607,13 @@ static void publish_ipc() {
     {
         CsGuard g(g_cfg_cs);
         c = g_cfg;
+        /* The message field carries a terminal error first; without one it
+         * carries the active recoverable warning (cloud relay warning, or the
+         * most recent per-channel warning in direct mode). A warning never
+         * drives the DLL state to ERROR. */
         last_err = g_last_error;
-        if (last_err.empty()) last_err = g_game_error.empty() ? g_lobby_error : g_game_error;
+        warning_msg = g_cloud_error;
+        if (!c.cloud) warning_msg = g_game_error.empty() ? g_lobby_error : g_game_error;
         reloads = g_reload_count;
         cfg_err = g_config_error;
         res_fail = g_resolve_failed;
@@ -1585,7 +1688,7 @@ static void publish_ipc() {
         s->lobby_port = snap.lobby_port;
         copy_utf8(s->host_address, sizeof(s->host_address), c.host_address.c_str());
         copy_utf8(s->log_path, sizeof(s->log_path), log_path.c_str());
-        copy_utf8(s->last_error_msg, sizeof(s->last_error_msg), last_err.c_str());
+        copy_utf8(s->last_error_msg, sizeof(s->last_error_msg), last_err.empty() ? warning_msg.c_str() : last_err.c_str());
         uint32_t n = (uint32_t)std::min<size_t>(snap.peers.size(), ICV6_MAX_PEERS);
         memset(s->peers, 0, sizeof(s->peers));
         for (uint32_t i = 0; i < n; i++) {
@@ -1612,6 +1715,11 @@ static void publish_ipc() {
 
 /* ======================= threads ======================= */
 
+/* True while a relay session is armed and no terminal outcome (Ready, timeout,
+ * Disconnected) has been reached. The runtime only waits on the relay pipe in
+ * that window; after a Dead/Ready outcome poll_relay just drains frames. */
+static bool relay_waiting() { return g_cloud_state.load() == ICV6_DLL_INIT && g_relay_wait.load() == RELAY_WAIT_READY; }
+
 static void poll_relay() {
     if (!g_cloud) return;
     SrwExclusive relay_dispatch(&g_relay_dispatch_lock);
@@ -1623,8 +1731,10 @@ static void poll_relay() {
         case RelayKind::Ready:
             if (g_engine->relay_ready(get32(payload), get32(payload + 4))) {
                 g_cloud_state = ICV6_DLL_READY;
+                g_relay_wait = RELAY_WAIT_NONE;
                 CsGuard g(g_cfg_cs);
                 g_last_error.clear();
+                g_cloud_error.clear();
                 LOGI("cloud relay pipe ready");
             }
             break;
@@ -1633,32 +1743,56 @@ static void poll_relay() {
             break;
         case RelayKind::PeerGone:
             if (g_engine->relay_peer_gone(get32(payload), now_ms())) {
-                g_cloud_state = ICV6_DLL_ERROR;
+                /* The relay host went away. The relay pipe itself is still
+                 * alive, so this is a recoverable cloud warning, not a terminal
+                 * failure: the next Ready (or the same host rejoining) clears it. */
+                g_relay_wait = RELAY_WAIT_FAILED;
                 g_relay->stop();
                 g_active_relay = {};
+                g_cloud_state = ICV6_DLL_INIT;
                 CsGuard g(g_cfg_cs);
-                g_last_error = "Cloud relay host disconnected";
+                g_cloud_error = "Cloud relay host disconnected";
+                LOGI("%s", g_cloud_error.c_str());
             }
             break;
         case RelayKind::Disconnected:
             g_cloud_state = ICV6_DLL_ERROR;
+            g_relay_wait = RELAY_WAIT_FAILED;
             g_engine->relay_disconnected();
             g_active_relay = {};
             {
                 CsGuard g(g_cfg_cs);
+                /* Terminal for this relay session: the pipe is gone. */
                 g_last_error = "Cloud relay pipe disconnected (" + std::to_string(get32(payload)) + ")";
-                LOGI("%s", g_last_error.c_str());
+                g_cloud_error.clear();
+                LOGE("%s", g_last_error.c_str());
             }
             break;
         case RelayKind::Error: {
+            /* Broker-reported error frame: the pipe stays open and Ready may
+             * still follow, so keep it as a recoverable cloud warning. */
             CsGuard g(g_cfg_cs);
-            g_last_error = "Cloud relay broker error (" + std::to_string(get32(payload)) + ")";
-            LOGE("%s", g_last_error.c_str());
+            g_cloud_error = "Cloud relay broker error (" + std::to_string(get32(payload)) + ")";
+            LOGE("%s", g_cloud_error.c_str());
             break;
         }
         default:
             break;
         }
+        g_ipc_dirty = true;
+    }
+    /* A relay still waiting for Ready after the transport handshake window is
+     * a terminal failure of this relay session. */
+    if (g_cloud_state.load() == ICV6_DLL_INIT && g_relay_wait.load() == RELAY_WAIT_READY &&
+        now_ms() - g_relay_wait_since >= kRelayReadyTimeoutMs) {
+        g_cloud_state = ICV6_DLL_ERROR;
+        g_relay_wait = RELAY_WAIT_FAILED;
+        g_relay->stop();
+        g_active_relay = {};
+        CsGuard g(g_cfg_cs);
+        g_last_error = "Cloud relay Ready timed out";
+        g_cloud_error.clear();
+        LOGE("%s", g_last_error.c_str());
         g_ipc_dirty = true;
     }
 }
@@ -1790,6 +1924,7 @@ static void close_all_managed() {
 
 DWORD WINAPI icv6_runtime_thread(LPVOID param) {
     HMODULE ref = (HMODULE)param; /* reference taken in DllMain, released below */
+    g_module = ref;
     g_running = true;
     DWORD pid = GetCurrentProcessId();
 
@@ -1826,9 +1961,10 @@ DWORD WINAPI icv6_runtime_thread(LPVOID param) {
 
     g_relay = new RelayTransport;
     g_engine = new OverlayEngine(&g_io);
-    /* Initialize MinHook & Winsock trampolines before reload_config() so Patch 3 can create its hook cleanly
-     * (Winsock detours stay pass-through until g_hooks_on = ok below). */
-    bool ok = install_hooks();
+    /* Initialize MinHook & Winsock trampolines before reload_config() so Patch 3
+     * can create its hook cleanly (Winsock detours stay pass-through until
+     * g_hooks_on = ok below). */
+    const bool ok = install_hooks();
     reload_config(false);
     g_hooks_on = ok;
     if (ok) LOGI("hook: Winsock hooks active");
@@ -1836,54 +1972,97 @@ DWORD WINAPI icv6_runtime_thread(LPVOID param) {
         CsGuard g(g_cfg_cs);
         g_last_error = "Winsock Hook 安装失败，请查看日志";
     }
+    /* Serve the relay pipe once before the first publish so a quick Ready is
+     * already reflected in the INIT -> READY state instead of ERROR. */
+    if (ok && relay_waiting()) poll_relay();
     publish_ipc();
 
     HANDLE ctl = CreateThread(NULL, 0, control_thread, NULL, 0, NULL);
 
     std::vector<uint8_t> buf(65536);
     uint64_t last_tick = 0, last_pub = 0;
-    while (!g_stop) {
-        poll_relay();
-        if (ok && g_reg_count.load() > 0) worker_poll_once(buf.data(), buf.size());
-        else WaitForSingleObject(g_wake, 20);
-        uint64_t now = now_ms();
-        if (now - last_tick >= 20) {
-            g_engine->tick(now);
-            last_tick = now;
-        }
-        if (g_ipc_dirty.exchange(false) || now - last_pub >= 200) {
-            publish_ipc();
-            last_pub = now;
-        }
-    }
-
-    /* ---------- shutdown ---------- */
-    LOGI("injciv6 unloading...");
-    if (ipc_reload_event()) SetEvent(ipc_reload_event());
-    if (ctl) {
-        if (WaitForSingleObject(ctl, 10000) != WAIT_OBJECT_0) {
-            LOGE("control thread still running; retaining runtime, retry unload");
-            while (WaitForSingleObject(ctl, 1000) != WAIT_OBJECT_0) Sleep(20);
-        }
-        CloseHandle(ctl);
-    }
-    /* Wake any threads blocked inside d_select / d_recvfrom before waiting for inflight detours */
-    {
-        std::vector<int> chans;
-        {
-            SrwShared g(&g_reg_lock);
-            for (auto &kv : g_by_chan) {
-                chans.push_back(kv.first);
-                SetEvent(kv.second->ev);
+    for (;;) {
+        while (!g_stop) {
+            poll_relay();
+            if (ok && g_reg_count.load() > 0) {
+                worker_poll_once(buf.data(), buf.size());
+            } else if (ok || g_stop) {
+                WaitForSingleObject(g_wake, 20);
+            } else {
+                /* Hooks could not be installed: no relay can become Ready, so a
+                 * bounded wait keeps the relay handshake timing out into ERROR. */
+                WaitForSingleObject(g_wake, 200);
+            }
+            uint64_t now = now_ms();
+            if (now - last_tick >= 20) {
+                g_engine->tick(now);
+                last_tick = now;
+            }
+            if (g_ipc_dirty.exchange(false) || now - last_pub >= 200) {
+                publish_ipc();
+                last_pub = now;
             }
         }
-        drain_hooks();
-        g_relay->stop();
-        g_engine->relay_disconnected();
-        for (int ch : chans) g_engine->close_channel(ch, now_ms());
+
+        /* ---------- shutdown ---------- */
+        LOGI("injciv6 unloading...");
+        if (ipc_reload_event()) SetEvent(ipc_reload_event());
+        if (ctl) {
+            if (WaitForSingleObject(ctl, 10000) != WAIT_OBJECT_0) {
+                LOGE("control thread still running; retaining runtime, retry unload");
+                while (WaitForSingleObject(ctl, 1000) != WAIT_OBJECT_0) Sleep(20);
+            }
+            CloseHandle(ctl);
+            ctl = NULL;
+        }
+        /* An unload that may be refused below leaves the detours disabled:
+         * callers fall through to the real Winsock functions until a retry. */
+        g_hooks_on = false;
+        bool drained = true;
+        /* Wake any threads blocked inside d_select / d_recvfrom before waiting for inflight detours */
+        {
+            std::vector<int> chans;
+            {
+                SrwShared g(&g_reg_lock);
+                for (auto &kv : g_by_chan) {
+                    chans.push_back(kv.first);
+                    SetEvent(kv.second->ev);
+                }
+            }
+            drained = drain_hooks(5000);
+            if (drained) {
+                g_relay->stop();
+                g_engine->relay_disconnected();
+                for (int ch : chans) g_engine->close_channel(ch, now_ms());
+            }
+        }
+        /* Revert byte patches and remove Patch 3 MinHook detour before MH_Uninitialize().
+         * The broadcast detour has its own in-flight count (enginepatch.cpp): when
+         * those calls are still running, engine_patch_shutdown retains the hook,
+         * the function pointers and MinHook state so none of them return into
+         * freed code. */
+        if (drained && (g_game_kind == ICV6_GAME_DX11 || g_game_kind == ICV6_GAME_DX12)) {
+            g_patch_status = engine_patch_shutdown();
+            if (!engine_patch_shutdown_complete()) drained = false;
+        }
+        if (!drained) {
+            /* Refuse to unload: keep the relay, engine, managed sockets and
+             * module references alive. The unload request returns failure, the
+             * injector keeps its LoadLibrary reference, and a later request
+             * retries once the pending async work has drained. */
+            g_stop = false;
+            g_force_reload = false;
+            /* Re-arm the Winsock detours that drain_hooks disabled; the MinHook
+             * trampolines and state are still intact. */
+            if (ok && g_mh_initialized) MH_EnableHook(MH_ALL_HOOKS);
+            g_hooks_on = ok;
+            publish_ipc();
+            LOGI("injciv6 unload refused: asynchronous work still pending; runtime kept alive");
+            ctl = CreateThread(NULL, 0, control_thread, NULL, 0, NULL);
+            continue; /* resume the main loop until the next stop request */
+        }
+        break;
     }
-    /* Revert byte patches and remove Patch 3 MinHook detour before MH_Uninitialize(). */
-    if (g_game_kind == ICV6_GAME_DX11 || g_game_kind == ICV6_GAME_DX12) g_patch_status = engine_patch_shutdown();
     remove_hooks();
     close_all_managed();
     publish_ipc();

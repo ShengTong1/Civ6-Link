@@ -242,6 +242,78 @@ int main() {
     icv6_set_runtime_thread(stalled);
     check(!icv6_request_stop_and_wait(0) && g_rt_thread.load() == stalled, "timeout retains runtime handle");
     check(SetEvent(stalled) && icv6_request_stop_and_wait(100) && !g_rt_thread.load(), "retry joins runtime once");
+
+    /* ---- completion callbacks queued with QueueUserAPC outlive the detour ---- */
+    {
+        static int fired;
+        static DWORD fired_bytes, fired_flags;
+        static LPWSAOVERLAPPED fired_ov;
+        fired = 0;
+        auto cb = [](DWORD, DWORD bytes, LPWSAOVERLAPPED ov, DWORD flags) {
+            fired_bytes = bytes;
+            fired_ov = ov;
+            fired_flags = flags;
+            ++fired;
+        };
+        OVERLAPPED ov = {};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        check(ov.hEvent != nullptr, "create overlapped event");
+        const long before = g_apc_refs.load();
+        complete_overlapped(&ov, cb, 77, 0x11);
+        check(fired == 0, "APC is queued, not run inline");
+        check(g_apc_refs.load() == before + 1, "queued callback counts as pending async work");
+        check(ov.Internal == 0 && ov.InternalHigh == 77 && WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0,
+              "overlapped fields and event published before the callback runs");
+        /* A non-alertable wait must not deliver the APC. */
+        check(SleepEx(20, FALSE) == 0 && fired == 0, "non-alertable wait leaves callback queued");
+        SleepEx(0, TRUE);
+        check(fired == 1 && fired_bytes == 77 && fired_flags == 0x11 && fired_ov == &ov,
+              "alertable wait runs the queued callback");
+        check(g_apc_refs.load() == before, "completed callback releases its reference");
+        CloseHandle(ov.hEvent);
+        /* The WSARecvFrom detour path queues one callback for an overlapped receive. */
+        SOCKET qs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        check(qs != INVALID_SOCKET, "open overlapped test socket");
+        MSPtr qms = register_socket(qs, CHAN_LOBBY_CLIENT, 0);
+        check(qms != nullptr, "register overlapped test socket");
+        g_io.deliver(qms->chan, Endpoint::v4(0x7F000001, 1), (const uint8_t *)"abcd", 4);
+        fired = 0;
+        OVERLAPPED rov = {};
+        rov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        WSABUF rb = {4, buf};
+        DWORD rn = 0;
+        check(d_wsarecvfrom(qs, &rb, 1, &rn, nullptr, nullptr, nullptr, &rov, cb) == 0 && rn == 4,
+              "overlapped receive completes inline");
+        check(fired == 0 && g_apc_refs.load() == before + 1, "overlapped receive queues its callback");
+        SleepEx(0, TRUE);
+        check(fired == 1 && fired_bytes == 4 && fired_ov == &rov && g_apc_refs.load() == before,
+              "overlapped receive callback runs and releases");
+        CloseHandle(rov.hEvent);
+        check(d_closesocket(qs) == 0, "close overlapped test socket");
+    }
+
+    /* ---- cloud warning is a recoverable per-channel state, cleared on recovery ---- */
+    {
+        /* Every kind keeps its own slot: game, host lobby, and the shared
+         * lobby/cloud slot for searching and discovery destinations. */
+        clear_channel_error(CHAN_GAME);
+        clear_channel_error(CHAN_LOBBY_HOST);
+        clear_channel_error(CHAN_LOBBY_CLIENT);
+        channel_error(CHAN_GAME, "game send failed");
+        check(g_game_error == "game send failed" && g_lobby_error.empty() && g_cloud_error.empty(),
+              "game warning stored in the game slot");
+        channel_error(CHAN_LOBBY_HOST, "lobby send failed");
+        check(g_lobby_error == "lobby send failed" && g_game_error == "game send failed", "host lobby slot separate");
+        channel_error(CHAN_LOBBY_CLIENT, "search send failed");
+        check(g_cloud_error == "search send failed" && g_lobby_error == "lobby send failed", "search slot separate");
+        clear_channel_error(CHAN_LOBBY_HOST);
+        check(g_lobby_error.empty() && g_game_error == "game send failed" && g_cloud_error == "search send failed",
+              "clear is per kind");
+        clear_channel_error(CHAN_GAME);
+        clear_channel_error(CHAN_LOBBY_CLIENT);
+        check(g_game_error.empty() && g_cloud_error.empty(), "all warnings cleared");
+    }
+
     WSACleanup();
     printf("Hook NIC regression passed (%u checks)\n", checks);
 }

@@ -277,15 +277,21 @@ func (a *app) tick() {
 		return
 	}
 	if s != nil && s.process != 0 && a.issue == nil {
-		message := waitingForSocket
+		message := "正在连接云中继…"
 		ready, err := s.gameStatus()
 		if err != nil {
 			a.message, a.issue = "联机通道异常", err
 			a.render()
 			return
 		}
-		if ready {
+		if s.client != nil && s.transport != nil && !s.transport.Stats().Connected {
+			message = "正在连接云中继…"
+		} else if ready {
 			message = "已就绪，可以进入游戏"
+		} else {
+			// The DLL is still waiting (relay Ready or the game opening its
+			// sockets): show a waiting message instead of an error.
+			message = waitingForSocket
 		}
 		if s.client != nil && !s.client.Snapshot().Connected {
 			message = "正在重新连接云中继…"

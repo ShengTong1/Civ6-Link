@@ -63,6 +63,10 @@ int detect_game_kind(); /* ICV6GameKind of the current process */
 uint32_t engine_patch_set(bool enable);
 /* Reverts all byte patches and removes all MinHook engine hooks cleanly before MH_Uninitialize(). */
 uint32_t engine_patch_shutdown();
+/* Calls still inside the broadcast-patch detour. Unload must refuse while > 0. */
+long engine_relay_bcast_inflight();
+/* True once engine_patch_shutdown() released every hook and MinHook handle. */
+bool engine_patch_shutdown_complete();
 /* Lock-free emergency disarm safe to call from DllMain detach fallback. */
 void engine_patch_disable_fast();
 uint32_t engine_patch_status();

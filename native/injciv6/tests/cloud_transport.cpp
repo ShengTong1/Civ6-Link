@@ -554,8 +554,8 @@ static SOCKET bind_loopback(sockaddr_in &addr, uint16_t port = 0) {
     return sock;
 }
 
-static void wait_dll_state(const ICV6State *state, uint8_t wanted) {
-    const uint64_t deadline = now_ms() + 4000;
+static void wait_dll_state(const ICV6State *state, uint8_t wanted, uint64_t timeout_ms = 4000) {
+    const uint64_t deadline = now_ms() + timeout_ms;
     for (;;) {
         const volatile ICV6State *live = state;
         const uint32_t seq = live->seq;
@@ -563,6 +563,46 @@ static void wait_dll_state(const ICV6State *state, uint8_t wanted) {
         const uint8_t current = live->dll_state;
         MemoryBarrier();
         if (!(seq & 1) && seq == live->seq && current == wanted) return;
+        assert(now_ms() < deadline);
+        Sleep(2);
+    }
+}
+
+/* Consistent snapshot of dll_state and whether last_error_msg is empty. The
+ * loop only accepts a copy whose SeqLock did not move. */
+static void read_state(const ICV6State *state, uint8_t &dll_state, bool &has_error) {
+    const volatile ICV6State *live = state;
+    for (;;) {
+        const uint32_t seq = live->seq;
+        if (seq & 1) {
+            Sleep(0);
+            continue;
+        }
+        MemoryBarrier();
+        const uint8_t st = live->dll_state;
+        const char first = live->last_error_msg[0];
+        MemoryBarrier();
+        if (live->seq == seq) {
+            dll_state = st;
+            has_error = first != 0;
+            return;
+        }
+    }
+}
+
+/* Waits for `wanted` and asserts no intermediate ERROR was ever published
+ * while the normal wait was in progress. */
+static void wait_dll_state_without_error(const ICV6State *state, uint8_t wanted) {
+    const uint64_t deadline = now_ms() + 4000;
+    for (;;) {
+        uint8_t current = 0;
+        bool has_error = false;
+        read_state(state, current, has_error);
+        assert(current != ICV6_DLL_ERROR);
+        if (current == wanted) {
+            assert(!has_error);
+            return;
+        }
         assert(now_ms() < deadline);
         Sleep(2);
     }
@@ -619,7 +659,6 @@ static void test_hook(const wchar_t *dll_path) {
     assert(unload && reload);
     pipe.connect();
     verify_hello(pipe);
-    pipe.send(header(RelayKind::Ready, 8), ready(2, 1));
 
     wchar_t mapping[64];
     swprintf(mapping, 64, ICV6_SHM_NAME_FMT, GetCurrentProcessId());
@@ -627,7 +666,25 @@ static void test_hook(const wchar_t *dll_path) {
     assert(map);
     const auto *state = static_cast<const ICV6State *>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(ICV6State)));
     assert(state && state->abi_version == 3 && state->struct_size == sizeof(ICV6State));
-    wait_dll_state(state, ICV6_DLL_READY);
+
+    /* A normally-connecting cloud relay stays in INIT with no error text until
+     * the broker sends Ready. The broker here takes 300 ms to answer: the state
+     * must never pass through ERROR and last_error_msg must stay empty. */
+    Sleep(300);
+    {
+        uint8_t st = 0;
+        bool has_error = true;
+        read_state(state, st, has_error);
+        assert(st == ICV6_DLL_INIT && !has_error);
+    }
+    pipe.send(header(RelayKind::Ready, 8), ready(2, 1));
+    wait_dll_state_without_error(state, ICV6_DLL_READY);
+    bool cleared = false;
+    {
+        uint8_t st = 0;
+        read_state(state, st, cleared);
+    }
+    assert(!cleared);
 
     SOCKET search = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     assert(search != INVALID_SOCKET);
@@ -678,6 +735,54 @@ static void test_hook(const wchar_t *dll_path) {
            game_data.payload[6] == MSG_DIRECT_DATA);
     assert(memcmp(game_data.payload.data() + kDirectHdrLen, payload, sizeof(payload)) == 0);
 
+    /* P1-4: a transient cloud error must not lock the state. Sending to a
+     * discovery port the relay cannot carry raises a recoverable warning but
+     * the state stays active; the next successful search clears it and the
+     * session keeps working. */
+    {
+        sockaddr_in unsupported{};
+        unsupported.sin_family = AF_INET;
+        unsupported.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+        unsupported.sin_port = htons(base + kBridgeDiscoveryPortCount); /* first port the relay cannot carry */
+        char req2[4];
+        memcpy(req2, kLobbyReq, 4);
+        const int r = sendto(search, req2, sizeof(req2), 0, reinterpret_cast<sockaddr *>(&unsupported),
+                             sizeof(unsupported));
+        assert(r == SOCKET_ERROR && WSAGetLastError() == WSAENETUNREACH);
+        /* The runtime may recover on its own, so we assert that the state never
+         * becomes a terminal ERROR and that the session is still active. */
+        const uint64_t warn_deadline = now_ms() + 3000;
+        for (;;) {
+            uint8_t st = 0;
+            bool has_err = false;
+            read_state(state, st, has_err);
+            assert(st != ICV6_DLL_ERROR);
+            if (now_ms() >= warn_deadline) break;
+            Sleep(5);
+        }
+        /* A successful search still reaches the relay and the game stays on. */
+        assert(sendto(search, reinterpret_cast<const char *>(kLobbyReq), 4, 0,
+                      reinterpret_cast<sockaddr *>(&discovery_addr), sizeof(discovery_addr)) == 4);
+        /* Consume any interleaved relay frames until the new search request
+         * shows up (the runtime may send its own recovery traffic first). */
+        const uint64_t search_deadline = now_ms() + 3000;
+        bool saw_search = false;
+        for (;;) {
+            const auto search2 = pipe.receive();
+            if (search2.header.channel == 1 && search2.payload.size() >= 7 &&
+                search2.payload[6] == MSG_DISCOVER_REQ) {
+                saw_search = true;
+                break;
+            }
+            assert(now_ms() < search_deadline);
+        }
+        assert(saw_search);
+        uint8_t st_ok = 0;
+        bool ignored = false;
+        read_state(state, st_ok, ignored);
+        assert(st_ok != ICV6_DLL_ERROR);
+    }
+
     write_config(false);
     assert(reload() == 1);
     wait_dll_state(state, ICV6_DLL_ERROR);
@@ -718,12 +823,125 @@ static void test_hook(const wchar_t *dll_path) {
     puts("PASS loaded DLL in test process: discovery, game detours, v3 IPC, fail-closed reload and loopback");
 }
 
+/* Observe the cloud relay's terminal failure paths in one isolated run:
+ *   --init reject    <dll>
+ *   --init timeout   <dll>
+ *   --init disconnect <dll>
+ * Each runs its own pipe and generation; the state must stay INIT without an
+ * error while waiting and become ERROR with a message only when the fault is
+ * terminal. */
+static void test_hook_init(const wchar_t *mode, const wchar_t *dll_path) {
+    WSADATA wsa;
+    assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    sockaddr_in discovery_addr, game_addr;
+    SOCKET sink = INVALID_SOCKET, probe = INVALID_SOCKET;
+    do {
+        if (sink != INVALID_SOCKET) closesocket(sink);
+        sink = bind_loopback(discovery_addr);
+    } while (ntohs(discovery_addr.sin_port) > 65436);
+    const unsigned base = ntohs(discovery_addr.sin_port);
+    do {
+        if (probe != INVALID_SOCKET) closesocket(probe);
+        probe = bind_loopback(game_addr);
+    } while (ntohs(game_addr.sin_port) >= base && ntohs(game_addr.sin_port) < base + kLocalDiscoveryPortCount);
+    const uint16_t game_port = ntohs(game_addr.sin_port);
+    closesocket(probe);
+
+    TestPipe pipe;
+    const std::wstring m(mode);
+    const uint64_t generation = m == L"reject" ? 0x1001 : (m == L"timeout" ? 0x1002 : 0x1003);
+    const auto filename = "cloud-native-init-" + std::to_string(GetCurrentProcessId()) + ".json";
+    const auto write_config = [&](uint64_t generation, const std::string &pipe_name) {
+        std::ofstream json(filename, std::ios::trunc);
+        assert(json.good());
+        json << R"({"transport":"cloud","role":"client","enable_engine_patch":false,"game_port":)" << game_port
+             << R"(,"discovery_port_base":)" << ntohs(discovery_addr.sin_port) << R"(,"relay_pipe":")" << pipe_name
+             << R"(","relay_generation":)" << generation << R"(,"relay_broker_pid":)" << pipe.cfg.broker_pid
+             << R"(,"relay_local_nonce":")";
+        constexpr char hex[] = "0123456789abcdef";
+        for (uint8_t b : pipe.cfg.nonce) json << hex[b >> 4] << hex[b & 15];
+        json << R"("})";
+    };
+    pipe.cfg.generation = generation;
+    write_config(generation, pipe.cfg.pipe);
+    assert(SetEnvironmentVariableW(L"INJCIV6_CONFIG", utf8_to_wide(filename).c_str()));
+    const HMODULE dll = LoadLibraryW(dll_path);
+    assert(dll);
+    const auto unload = reinterpret_cast<DWORD(WINAPI *)(LPVOID)>(GetProcAddress(dll, "InjCiv6Unload"));
+    const auto reload = reinterpret_cast<int (*)()>(GetProcAddress(dll, "InjCiv6Reload"));
+    assert(unload && reload);
+    pipe.connect();
+    verify_hello(pipe);
+
+    wchar_t mapping[64];
+    swprintf(mapping, 64, ICV6_SHM_NAME_FMT, GetCurrentProcessId());
+    HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, mapping);
+    assert(map);
+    const auto *state = static_cast<const ICV6State *>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(ICV6State)));
+    assert(state && state->abi_version == 3 && state->struct_size == sizeof(ICV6State));
+
+    /* Wait for INIT first: the relay has not answered yet. */
+    wait_dll_state(state, ICV6_DLL_INIT);
+    {
+        uint8_t st = 0;
+        bool has_error = true;
+        read_state(state, st, has_error);
+        assert(st == ICV6_DLL_INIT && !has_error);
+    }
+
+    const bool reject = m == L"reject";
+    const bool timeout = m == L"timeout";
+    if (reject) {
+        /* The broker answers the Hello with an Error frame (e.g. room
+         * rejection): terminal ERROR with a message, never a silent INIT. */
+        pipe.send(header(RelayKind::Error, 4), {0, 0, 0, 5});
+        wait_dll_state(state, ICV6_DLL_ERROR);
+        uint8_t st = 0;
+        bool has_error = false;
+        read_state(state, st, has_error);
+        assert(st == ICV6_DLL_ERROR && has_error);
+    } else if (timeout) {
+        /* Broker accepts the Hello but never sends Ready: INIT with no error
+         * throughout the wait, then terminal ERROR from the ready timeout. */
+        const uint64_t start = now_ms();
+        wait_dll_state(state, ICV6_DLL_ERROR, 12000);
+        assert(now_ms() - start >= 5000 && now_ms() - start < 12000);
+        uint8_t st = 0;
+        bool has_error = false;
+        read_state(state, st, has_error);
+        assert(st == ICV6_DLL_ERROR && has_error);
+    } else {
+        /* The pipe is closed before Ready: terminal ERROR with a message. */
+        pipe.close();
+        wait_dll_state(state, ICV6_DLL_ERROR);
+        uint8_t st = 0;
+        bool has_error = false;
+        read_state(state, st, has_error);
+        assert(st == ICV6_DLL_ERROR && has_error);
+    }
+
+    UnmapViewOfFile(state);
+    CloseHandle(map);
+    closesocket(sink);
+    assert(unload(NULL) == 1);
+    assert(FreeLibrary(dll));
+    SetEnvironmentVariableW(L"INJCIV6_CONFIG", NULL);
+    DeleteFileW(utf8_to_wide(filename).c_str());
+    WSACleanup();
+    printf("PASS loaded DLL relay %ls: INIT without error while waiting, terminal ERROR on fault\n", mode);
+}
+
 int wmain(int argc, wchar_t **argv) {
     test_frame_and_config();
     test_discovery();
     test_game();
     test_pipe_io();
     test_pipe_rejections();
-    if (argc == 2) test_hook(argv[1]);
+    if (argc >= 2 && wcscmp(argv[1], L"--init") == 0) {
+        assert(argc >= 4);
+        test_hook_init(argv[2], argv[3]);
+    } else if (argc == 2) {
+        test_hook(argv[1]);
+    }
     puts("CLOUD TRANSPORT ALL PASS");
 }
