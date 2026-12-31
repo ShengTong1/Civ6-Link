@@ -218,7 +218,7 @@ func TestWriteConfigRecordsDigest(t *testing.T) {
 	if err := os.WriteFile(path, jsonWithForeign(c, map[string]any{"debug_block_p2p": true}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.writeConfig(c); err != nil {
+	if err := s.writeConfig(s.game.Exe, c); err != nil {
 		t.Fatal(err)
 	}
 	onDisk, err := os.ReadFile(path)

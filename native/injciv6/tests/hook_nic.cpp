@@ -1,5 +1,23 @@
 // Exercise the detours with counted originals and real loopback sockets.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "icv6_config.h"
+
+static bool dns_down = false;
+static int lookup(PCWSTR, PCWSTR service, const ADDRINFOW *hints, PADDRINFOW *out) {
+    return dns_down ? WSAHOST_NOT_FOUND : GetAddrInfoW(L"127.0.0.1", service, hints, out);
+}
+static icv6::ConfigSource dns_config(icv6::Config &cfg, std::string &) {
+    cfg = {};
+    cfg.host_address = "test.invalid";
+    cfg.enable_engine_patch = false;
+    return icv6::CFG_JSON;
+}
+#define GetAddrInfoW lookup
+#define load_config dns_config
 #include "../src/fkhook.cpp"
+#undef load_config
+#undef GetAddrInfoW
 
 #include <cstdio>
 #include <cstdlib>
@@ -325,8 +343,7 @@ int main() {
     /* ---- cloud warning is a recoverable per-channel state, cleared on recovery ---- */
     {
         g_cloud = true;
-        /* Every kind keeps its own slot: game, host lobby, and the shared
-         * lobby/cloud slot for searching and discovery destinations. */
+        /* A bridge warning must survive search failures and recovery. */
         clear_channel_error(CHAN_GAME);
         clear_channel_error(CHAN_LOBBY_HOST);
         clear_channel_error(CHAN_LOBBY_CLIENT);
@@ -336,13 +353,20 @@ int main() {
         channel_error(CHAN_LOBBY_HOST, "lobby send failed");
         check(g_lobby_error == "lobby send failed" && g_game_error == "game send failed", "host lobby slot separate");
         channel_error(CHAN_LOBBY_CLIENT, "search send failed");
-        check(g_cloud_error == "search send failed" && g_lobby_error == "lobby send failed", "search slot separate");
+        check(g_search_error == "search send failed" && g_lobby_error == "lobby send failed", "search slot separate");
+        g_cloud_error = "bridge failed";
+        clear_channel_error(CHAN_LOBBY_CLIENT);
+        check(cloud_warning_text() == "bridge failed" && g_search_error.empty(), "search recovery preserves bridge");
+        channel_error(CHAN_LOBBY_CLIENT, "search send failed");
+        check(cloud_warning_text() == "bridge failed", "search failure preserves bridge");
+        g_cloud_error.clear();
+        check(cloud_warning_text() == "game send failed", "bridge recovery preserves game");
         clear_channel_error(CHAN_LOBBY_HOST);
-        check(g_lobby_error.empty() && g_game_error == "game send failed" && g_cloud_error == "search send failed",
+        check(g_lobby_error.empty() && g_game_error == "game send failed" && g_search_error == "search send failed",
               "clear is per kind");
         clear_channel_error(CHAN_GAME);
         clear_channel_error(CHAN_LOBBY_CLIENT);
-        check(g_game_error.empty() && g_cloud_error.empty(), "all warnings cleared");
+        check(cloud_warning_text().empty(), "all warnings cleared");
         g_cloud = false;
     }
 
@@ -370,7 +394,7 @@ int main() {
         SOCKET probe2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         check(d_bind(probe2, (sockaddr *)&bind_addr, sizeof(bind_addr)) == SOCKET_ERROR &&
               WSAGetLastError() == WSAEOPNOTSUPP, "guest cloud 62904 bind rejected");
-        check(!g_cloud_error.empty(), "guest search warning recorded");
+        check(!g_search_error.empty() && g_cloud_error.empty(), "guest search warning recorded");
         check(!cloud_warning_text().empty(), "guest bind rejection published to IPC");
         d_closesocket(probe2);
         clear_channel_error(CHAN_LOBBY_CLIENT);
@@ -447,6 +471,41 @@ int main() {
         g_nic_pinned = saved_pinned;
     }
 
+    {
+        RelayTransport relay;
+        g_relay = &relay;
+        g_nic_pinned = false;
+        g_nic_failed = false;
+        check(ipc_open(GetCurrentProcessId()), "open DNS status mapping");
+        auto verify = [](bool failed) {
+            publish_ipc();
+            ipc_write([&](ICV6State *state) {
+                check(state->dll_state == ICV6_DLL_READY, "DNS warning keeps polling active");
+                check(bool(state->flags & ICV6_FLAG_RESOLVE_FAILED) == failed, "DNS flag follows lookup");
+                check(bool(state->last_error_msg[0]) == failed, "DNS text follows lookup");
+            });
+        };
+        dns_down = true;
+        reload_config(false);
+        g_io.report_channel_error(CHAN_LOBBY_CLIENT, "unresolved manual target");
+        verify(true);
+        dns_down = false;
+        re_resolve_host();
+        verify(false);
+        const auto hosts = engine.config().host_eps;
+        dns_down = true;
+        re_resolve_host();
+        check(!hosts.empty() && engine.config().host_eps == hosts, "keep last good host");
+        verify(true);
+        channel_error(CHAN_LOBBY_HOST, "independent lobby failure");
+        dns_down = false;
+        re_resolve_host();
+        check(direct_warning() == "independent lobby failure", "DNS recovery preserves lobby failure");
+        clear_channel_error(CHAN_LOBBY_HOST);
+        verify(false);
+        ipc_close();
+        g_relay = nullptr;
+    }
     WSACleanup();
     printf("Hook NIC regression passed (%u checks)\n", checks);
 }

@@ -71,6 +71,8 @@ void OverlayEngine::set_config(const EngineConfig &cfg) {
     const bool transport_changed = cfg_.cloud != cfg.cloud;
     const bool role_changed = cfg_.role != cfg.role;
     const bool mode_changed = cfg_.mode != cfg.mode;
+    const bool discovery_changed = cfg_.manual_host != cfg.manual_host || cfg_.fanout != cfg.fanout ||
+                                   cfg_.bcast_v4 != cfg.bcast_v4;
     cfg_ = cfg;
     if (cfg_.cloud) {
         cfg_.enable_p2p = false;
@@ -83,7 +85,7 @@ void OverlayEngine::set_config(const EngineConfig &cfg) {
         clear_relay_session();
         game_role_ = cfg_.role;
     }
-    if (hosts_changed || mode_changed) {
+    if (hosts_changed || mode_changed || discovery_changed) {
         /* The target or mode changed: retire delayed raw copies still destined
          * for the old host/broadcast target so a reload never replays stale
          * 4-byte lobby packets to a previous address. */

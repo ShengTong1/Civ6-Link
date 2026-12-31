@@ -343,6 +343,52 @@ func WriteConfig(path string, c Config) error {
 // The destination is replaced via rename only after the temp file is fully
 // written; if the rename fails the previous file is left intact.
 func WriteConfigBytes(path string, b []byte) error {
+	return writeConfigBytes(path, b, nil)
+}
+
+// ReplaceConfigBytes requires the original snapshot to be unchanged. A nil
+// snapshot means the file must still be absent, distinct from an empty file.
+func ReplaceConfigBytes(path string, b, original []byte) error {
+	digest := RawDigest(original)
+	return writeConfigBytes(path, b, func() error {
+		current, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			if original == nil {
+				return nil
+			}
+		} else if err != nil {
+			return err
+		} else if original != nil && RawDigest(current) == digest {
+			return nil
+		}
+		return errors.New("游戏配置已被其他程序修改，请停止联机后重试")
+	})
+}
+
+// Serialize cooperating processes across the check and rename. An unrelated
+// editor can still modify the destination between those two operations.
+func replaceOnce(tmp, path string, check func() error) error {
+	name, err := windows.UTF16PtrFromString(path + ".lock")
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(name, windows.DELETE, 0, nil, windows.CREATE_NEW, windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_EXISTS) {
+			return windows.ERROR_SHARING_VIOLATION
+		}
+		return err
+	}
+	defer windows.CloseHandle(h)
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return os.Rename(tmp, path)
+}
+
+func writeConfigBytes(path string, b []byte, check func() error) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
@@ -372,7 +418,7 @@ func WriteConfigBytes(path string, b []byte) error {
 	// old file intact.
 	var renameErr error
 	for attempt := 0; attempt < 40; attempt++ {
-		if renameErr = os.Rename(tmp, path); renameErr == nil {
+		if renameErr = replaceOnce(tmp, path, check); renameErr == nil {
 			return nil
 		}
 		if !isTransientRenameError(renameErr) {
@@ -699,7 +745,10 @@ func HookStatus(s *ipc.Snapshot, pid uint32) (bool, error) {
 	if !currentDLLVersion(s) || s.PID != pid || time.Since(s.LastUpdate) > 5*time.Second || time.Until(s.LastUpdate) > time.Second {
 		return false, errors.New("游戏组件版本、进程或更新时间不匹配，请重启游戏")
 	}
-	if !s.Has(ipc.FlagHooksActive) || s.Has(ipc.FlagConfigError|ipc.FlagResolveFailed) || s.NICStatus == ipc.NICStatusFailed || s.DllState < ipc.DllReady || s.DllState > ipc.DllClientActive {
+	// A running DLL retries DNS and publishes the warning in LastError. A
+	// bare failure flag has no warning to display and remains an error.
+	unreportedFailure := s.Has(ipc.FlagResolveFailed) && s.LastError == ""
+	if !s.Has(ipc.FlagHooksActive) || s.Has(ipc.FlagConfigError) || unreportedFailure || s.NICStatus == ipc.NICStatusFailed || s.DllState < ipc.DllReady || s.DllState > ipc.DllClientActive {
 		// A still-waiting cloud relay stays in DllInit with no error text: this
 		// is a normal wait, not a failure, so the UI keeps showing the waiting
 		// message instead of locking into an error.

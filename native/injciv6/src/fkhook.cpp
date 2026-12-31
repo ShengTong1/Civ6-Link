@@ -150,11 +150,13 @@ static CritSec g_channel_cs; // serialize open and close outside registry and po
  * (re)opened successfully or when it sends successfully again, and is a
  * recoverable warning: it never turns the DLL state into ERROR. */
 static std::string g_game_error, g_lobby_error, g_search_error, g_cloud_error;
+static std::string g_resolve_warning;
 // Opening another socket does not prove a failed send has recovered.
 static std::string g_send_errors[CHAN_LOBBY_CLIENT + 1];
 
 static std::string direct_warning() {
     CsGuard policy(g_cfg_cs);
+    if (!g_resolve_warning.empty()) return g_resolve_warning;
     for (const auto kind : {CHAN_GAME, CHAN_LOBBY_HOST, CHAN_LOBBY_CLIENT}) {
         if (!g_send_errors[kind].empty()) return g_send_errors[kind];
     }
@@ -175,16 +177,13 @@ static void channel_error(ChanKind kind, const char *message) {
     CsGuard policy(g_cfg_cs);
     if (kind == CHAN_GAME) g_game_error = message;
     else if (kind == CHAN_LOBBY_HOST) g_lobby_error = message;
-    else if (g_cloud) g_cloud_error = message;
     else g_search_error = message;
     g_ipc_dirty = true;
 }
-/* message == NULL clears every channel warning of that kind. */
 static void clear_channel_error(ChanKind kind) {
     CsGuard policy(g_cfg_cs);
     if (kind == CHAN_GAME) g_game_error.clear();
     else if (kind == CHAN_LOBBY_HOST) g_lobby_error.clear();
-    else if (g_cloud) g_cloud_error.clear();
     else g_search_error.clear();
     g_ipc_dirty = true;
 }
@@ -479,6 +478,10 @@ public:
     uint64_t rand64() override { return secure_rand64(); }
 
     void report_channel_error(ChanKind kind, const char *message) override {
+        // An unresolved manual target already has a DNS warning. Duplicating it
+        // in the search slot would leave stale text until the next send.
+        CsGuard policy(g_cfg_cs);
+        if (kind == CHAN_LOBBY_CLIENT && !g_resolve_warning.empty()) return;
         channel_error(kind, message);
     }
 
@@ -1539,10 +1542,11 @@ static void reload_config(bool is_reload) {
         g_config_error = cfg_err;
         g_resolve_failed = !rok;
         g_host_is_name = is_name;
+        g_resolve_warning = !rok && is_name ? rerr : std::string();
         if (nic_failed) {
             g_last_error = "网卡固定失败: " + nic_err;
         } else {
-            g_last_error = cfg_err ? ("配置文件错误: " + err) : (!rok ? rerr : std::string());
+            g_last_error = cfg_err ? ("配置文件错误: " + err) : (!rok && !is_name ? rerr : std::string());
         }
         if (!cfg_err && !nic_failed && c.cloud && !keep_relay) {
             /* A new relay session starts from a clean cloud error channel. */
@@ -1600,14 +1604,14 @@ static void re_resolve_host() {
             g_resolve_failed = true;
             /* Transient: the next lookup may succeed, so it is a flag plus a
              * warning text, never g_last_error (which holds terminal errors). */
-            g_lobby_error = err;
+            g_resolve_warning = err;
             g_ipc_dirty = true;
             /* Never drop the last good endpoints on a transient re-resolution
              * failure, including a fixed (pinned) NIC: keep sending to the
              * existing host instead of clearing host_eps and fanouting. */
             return;
         } else {
-            if (g_resolve_failed) g_lobby_error.clear();
+            g_resolve_warning.clear();
             g_resolve_failed = false;
             g_ipc_dirty = true;
             if (hosts == g_ecfg.host_eps) return;
@@ -1662,7 +1666,7 @@ static void publish_ipc() {
     bool hooks = g_hooks_on.load();
     ipc_write([&](ICV6State *s) {
         if (!hooks) s->dll_state = g_stop ? ICV6_DLL_UNLOADING : ICV6_DLL_ERROR;
-        else if (cfg_err || res_fail || nic_failed || !last_err.empty()) s->dll_state = ICV6_DLL_ERROR;
+        else if (cfg_err || nic_failed || !last_err.empty()) s->dll_state = ICV6_DLL_ERROR;
         else if (c.cloud && g_cloud_state.load() != ICV6_DLL_READY) s->dll_state = (uint8_t)g_cloud_state.load();
         else if (snap.game_open) s->dll_state = snap.role == ICV6_ROLE_HOST ? ICV6_DLL_HOST_ACTIVE : ICV6_DLL_CLIENT_ACTIVE;
         else if (snap.lobby_open) s->dll_state = ICV6_DLL_HOST_ACTIVE;

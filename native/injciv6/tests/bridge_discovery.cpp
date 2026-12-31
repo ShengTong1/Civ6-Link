@@ -1,4 +1,4 @@
-﻿#include "icv6_config.h"
+#include "icv6_config.h"
 #include "overlay_engine.h"
 
 #include <cassert>
@@ -235,7 +235,46 @@ static void test_manual_host_no_fanout() {
     assert(io.sent[1].endpoint == Endpoint::v4(0xFFFFFFFFu, 62900));
 }
 
+static void test_auto_target_changes() {
+    TestIO io;
+    OverlayEngine engine(&io);
+    EngineConfig cfg;
+    cfg.role = ICV6_ROLE_CLIENT;
+    cfg.mode = ICV6_MODE_AUTO;
+    cfg.fanout = true;
+    cfg.bcast_v4 = {0xc00002ff};
+    engine.set_config(cfg);
+    engine.open_channel(1, CHAN_LOBBY_CLIENT, 50000, 0);
+    const auto dst = Endpoint::v4(INADDR_BROADCAST, 62900);
+    uint8_t req[sizeof(kLobbyReq)];
+    memcpy(req, kLobbyReq, sizeof(kLobbyReq));
+    uint64_t now = 1000;
+    auto verify = [&](const EngineConfig &next, size_t expected) {
+        engine.set_config(cfg);
+        io.sent.clear();
+        assert(engine.on_game_send(1, dst, req, 4, now) == SR_HANDLED);
+        assert(io.sent.size() == 2);
+        io.sent.clear();
+        engine.set_config(next);
+        engine.tick(now + 300);
+        assert(io.sent.size() == expected);
+        now += 1000;
+    };
+    verify(cfg, 2);
+    auto next = cfg;
+    next.manual_host = true;
+    verify(next, 0);
+    next.fanout = false;
+    verify(next, 0);
+    next.manual_host = false;
+    verify(next, 0);
+    next = cfg;
+    next.bcast_v4.clear();
+    verify(next, 0);
+}
+
 int main() {
+    test_auto_target_changes();
     test_config();
     test_discovery(0);
     test_discovery(46301);

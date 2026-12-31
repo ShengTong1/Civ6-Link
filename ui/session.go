@@ -462,7 +462,7 @@ func (s *playSession) attachGame(parent context.Context, game inject.Game) error
 		cfg, err = s.prepareBridge(parent, game)
 	}
 	if err == nil {
-		err = s.writeConfig(cfg)
+		err = s.writeConfig(game.Exe, cfg)
 	}
 	if err != nil {
 		s.closeBridge()

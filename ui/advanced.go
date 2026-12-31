@@ -294,17 +294,27 @@ func (a *app) optionsDialog(run bool) error {
 // debug_block_p2p survive a rewrite), and records the digest of what was
 // actually written. This is used both for the initial attach (new session
 // takeover) and for hot reloads.
-func (s *playSession) writeConfig(cfg inject.Config) error {
-	path := inject.ConfigPath(s.game.Exe)
+func (s *playSession) writeConfig(exe string, cfg inject.Config) error {
+	if !filepath.IsAbs(exe) {
+		return errors.New("游戏程序路径无效")
+	}
+	path := inject.ConfigPath(exe)
 	oldRaw, err := inject.ReadConfigRaw(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return s.replaceConfig(path, cfg, oldRaw)
+}
+
+func (s *playSession) replaceConfig(path string, cfg inject.Config, oldRaw []byte) error {
+	if err := cfg.Validate(); err != nil {
 		return err
 	}
 	b, err := inject.ConfigRawFrom(cfg, oldRaw)
 	if err != nil {
 		return err
 	}
-	if err := inject.WriteConfigBytes(path, b); err != nil {
+	if err := inject.ReplaceConfigBytes(path, b, oldRaw); err != nil {
 		return err
 	}
 	s.configDigest = inject.RawDigest(b)
@@ -324,8 +334,8 @@ func (s *playSession) writeDirect(cfg inject.Config) error {
 	// in-memory request snapshot this session started from. Otherwise the
 	// config was changed by another program (or this is a stale snapshot from
 	// before the caller refreshed s.request.direct) and must not be rewritten.
-	prev, err := inject.ReadConfig(path)
-	if err != nil {
+	prev := inject.DefaultConfig()
+	if err := json.Unmarshal(oldRaw, &prev); err != nil {
 		return err
 	}
 	if prev != s.request.direct {
@@ -337,13 +347,5 @@ func (s *playSession) writeDirect(cfg inject.Config) error {
 	if s.configDigest != "" && inject.RawDigest(oldRaw) != s.configDigest {
 		return errors.New("游戏配置已被其他程序修改，请停止联机后重试")
 	}
-	b, err := inject.ConfigRawFrom(cfg, oldRaw)
-	if err != nil {
-		return err
-	}
-	if err := inject.WriteConfigBytes(path, b); err != nil {
-		return err
-	}
-	s.configDigest = inject.RawDigest(b)
-	return nil
+	return s.replaceConfig(path, cfg, oldRaw)
 }
