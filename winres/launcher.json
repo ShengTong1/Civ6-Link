@@ -1,0 +1,13 @@
+{
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": {
+        "identity": {"name": "CivLink.Launcher", "version": "2.0.3.0"},
+        "description": "CivLink 便携启动器",
+        "execution-level": "require administrator",
+        "ui-access": false
+      }
+    }
+  },
+  "RT_GROUP_ICON": {"#1": {"0000": "host.ico"}}
+}

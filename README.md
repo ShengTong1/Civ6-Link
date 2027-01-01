@@ -1,6 +1,6 @@
 # CivLink 2.0.3 · 文明 VI 联机助手
 
-Windows x64 便携版。解压后双击 CivLink.exe，主窗口可在普通用户权限下使用，游戏注入需要 Windows 管理员权限。基于 injciv6 v0.4.1 的网络工具、状态协议和 Go 桌面技术开发，沿用 CivLink 的状态统计和模拟测试思路。
+Windows x64 便携版。确认来源后完整解压到仅自己可写的目录，双击 CivLinkLauncher.exe，弹出 UAC 时点「是」。若选「否」，Windows 将取消启动，可重新双击。便携设置保存在同目录的 profile 下，请勿分享用过的目录。Open-CivLink.cmd 是兼容入口。直接运行 CivLink.exe 可在普通权限下查看界面，使用系统用户配置，游戏注入需要管理员权限。基于 injciv6 v0.4.1 的网络工具、状态协议和 Go 桌面技术开发，沿用 CivLink 的状态统计和模拟测试思路。
 
 ## 开始联机
 

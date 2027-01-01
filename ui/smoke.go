@@ -200,7 +200,15 @@ func smokeCopyRow(a *app) error {
 	} {
 		table := pair.table.BoundsPixels()
 		button := pair.copy.BoundsPixels()
-		if button.Y < table.Y+table.Height {
+		row := pair.copy.Parent().BoundsPixels()
+		// Hidden smoke windows can have zero bounds before the first layout.
+		if pair.copy.Parent().MaxSize().Width != 0 {
+			return errors.New(pair.name + "复制地址按钮所在行不应限制最大宽度")
+		}
+		if button.X < 0 || button.X+button.Width > row.Width {
+			return fmt.Errorf("%s复制地址被裁切 button=%v row=%v", pair.name, button, row)
+		}
+		if row.Y+button.Y < pair.table.Parent().BoundsPixels().Y+table.Y+table.Height {
 			return errors.New(pair.name + "「复制地址」按钮仍与网卡表同行")
 		}
 	}

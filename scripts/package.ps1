@@ -15,11 +15,13 @@ try {
     foreach($path in @('build',$dist,$dest)){
         if(!(Test-Path -LiteralPath $path)){New-Item -ItemType Directory -Path $path | Out-Null}
     }
-    if ($RefreshResources -or !(Test-Path -LiteralPath 'rsrc_windows_amd64.syso')){
+    if ($RefreshResources -or !(Test-Path -LiteralPath 'rsrc_windows_amd64.syso') -or !(Test-Path -LiteralPath 'cmd/launcher/rsrc_windows_amd64.syso')){
         $res=Join-Path $root 'build/go-winres.exe'
         if(!(Test-Path -LiteralPath $res)){ $res='go-winres' }
         & $res make --arch amd64
         if($LASTEXITCODE -ne 0){throw 'resources failed'}
+        & $res make --arch amd64 --in winres/launcher.json --out cmd/launcher/rsrc
+        if($LASTEXITCODE -ne 0){throw 'launcher resources failed'}
     }
     & $Go vet -mod=vendor ./...
     if($LASTEXITCODE -ne 0){throw 'vet failed'}
@@ -49,6 +51,11 @@ try {
         if(-not $injectSums.ContainsKey($name)){throw "inject hash manifest missing $name"}
     }
     $injectLd="-X civlink/core/inject.dllSHA=$($injectSums['hookdll64.dll']) -X civlink/core/inject.toolSHA=$($injectSums['CivLinkInject.exe'])"
+    $launcher=Join-Path $dest 'CivLinkLauncher.exe'
+    & $Go build -mod=vendor -buildvcs=false -trimpath -ldflags '-s -w -H windowsgui' -o $launcher ./cmd/launcher
+    if($LASTEXITCODE -ne 0){throw 'launcher build failed'}
+    Copy-Item -LiteralPath 'scripts/Open-CivLink.cmd' -Destination $dest -Force
+    # Run automated checks directly so the launcher never prompts for UAC here.
     $exe=Join-Path $dest 'CivLink.exe'
     & $Go build -mod=vendor -buildvcs=false -trimpath -ldflags "-s -w -H windowsgui -X civlink/core/sim.overlaySHA=$digest $injectLd" -o $exe .
     if($LASTEXITCODE -ne 0){throw 'build failed'}
@@ -60,7 +67,7 @@ try {
     } finally { $env:CIVLINK_TEST_RELEASE=$previousRelease }
     if((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne '2.0.3.0'){throw 'version mismatch'}
     $docs=@('TESTING.md','CLOUD_UI.md','CLOUD_TRANSPORT_NATIVE.md','CLOUDLAB.md','CVLR_V2.md','NIC_POLICY.md','SERVER_DEPLOY.md','OVERLAY-LICENSES.txt')
-    $files=@('CivLink.exe','CivLink-OverlayTest.exe','hookdll64.dll','CivLinkInject.exe','inject-sha256.txt','overlay.txt','README.md','NOTICE.txt','smoke.txt','selftest.txt','civlink-firewall.ps1')+$docs
+    $files=@('CivLinkLauncher.exe','Open-CivLink.cmd','CivLink.exe','CivLink-OverlayTest.exe','hookdll64.dll','CivLinkInject.exe','inject-sha256.txt','overlay.txt','README.md','NOTICE.txt','smoke.txt','selftest.txt','civlink-firewall.ps1')+$docs
     $docPaths=$docs | ForEach-Object { Join-Path 'docs' $_ }
     Copy-Item -LiteralPath (@('README.md','NOTICE.txt','scripts/civlink-firewall.ps1')+$docPaths) -Destination $dest -Force
     foreach($test in 'smoke','selftest'){

@@ -183,6 +183,10 @@ func (a *app) playPage(p *playControls, tab int) TabPage {
 	}
 	roleRow := bar(fieldLabel("你的身份"),
 		ComboBox{AssignTo: &p.role, Model: []string{"我要建房（房主）", "我要加入（客机）"}, CurrentIndex: 0, OnCurrentIndexChanged: a.resetChoice}, HSpacer{})
+	if !cloud {
+		// Reserve the LAN guest checkbox height on both direct tabs.
+		roleRow.MinSize.Height = 32
+	}
 	if tab == lanTab {
 		roleRow.Children = append(roleRow.Children, CheckBox{AssignTo: &a.lanSearch, Visible: false,
 			Text: "自动搜索房间（局域网广播）", OnCheckedChanged: func() {
@@ -193,6 +197,7 @@ func (a *app) playPage(p *playControls, tab int) TabPage {
 			}})
 	}
 	rows := []Widget{roleRow}
+	var addressNote **walk.Label
 	if cloud {
 		address := a.cloudSettings.RelayAddr
 		if address == defaultCloudEndpoint {
@@ -211,11 +216,11 @@ func (a *app) playPage(p *playControls, tab int) TabPage {
 	} else if ipv6 {
 		rows = append(rows, a.ipv6NICRow()...)
 		rows = append(rows, a.nicCopyRow(&a.nic6.copy, a.copyIPv6Address))
-		rows = append(rows, Label{AssignTo: &a.nic6.note, Visible: false, TextColor: warning, EllipsisMode: EllipsisEnd})
+		addressNote = &a.nic6.note
 	} else {
 		rows = append(rows, a.lanNICRow()...)
 		rows = append(rows, a.nicCopyRow(&a.nic.copy, a.copyInvite))
-		rows = append(rows, Label{AssignTo: &a.nic.note, Visible: false, TextColor: warning, EllipsisMode: EllipsisEnd})
+		addressNote = &a.nic.note
 	}
 	codeFields := []Widget{
 		Label{AssignTo: &p.codeLabel, MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}},
@@ -230,8 +235,13 @@ func (a *app) playPage(p *playControls, tab int) TabPage {
 		codeFields = append(codeFields, PushButton{AssignTo: &p.copy, Text: "复制邀请", MinSize: Size{Width: 90},
 			ToolTipText: "中继传输未加密，请只把邀请发给好友。", OnClicked: a.copyInvite})
 	}
+	rows = append(rows, Composite{AssignTo: &p.codeRow, Layout: HBox{MarginsZero: true, Spacing: 8}, Children: codeFields})
+	if addressNote != nil {
+		// Keep the same line below either action even when only IPv6 has a warning.
+		rows = append(rows, Label{AssignTo: addressNote, Visible: false, AlwaysConsumeSpace: true,
+			MinSize: Size{Height: 18}, TextColor: warning, EllipsisMode: EllipsisEnd})
+	}
 	rows = append(rows,
-		Composite{AssignTo: &p.codeRow, Layout: HBox{MarginsZero: true, Spacing: 8}, Children: codeFields},
 		PushButton{AssignTo: &p.start, Text: "开始联机", MinSize: Size{Height: 42},
 			Font: Font{Family: "Microsoft YaHei UI", PointSize: 12, Bold: true}, OnClicked: a.startPlay},
 		VSpacer{},
@@ -267,14 +277,10 @@ func nicRowTable(caption **walk.Label, table **walk.TableView, model walk.TableM
 	)
 }
 
-// nicCopyRow is the standalone row that holds the host's "复制地址" button.
-// It keeps the same 90px button width and right alignment as the guest's
-// 粘贴 button, so host and guest rows line up. The row keeps its height in
-// guest mode (button hidden) so switching roles never makes the card jump.
+// Keep the button directly in the full-width row, like the guest paste action.
+// Walk's themed button can exceed 90 DIPs and a fixed wrapper clips both edges.
 func (a *app) nicCopyRow(copyBtn **walk.PushButton, onCopy func()) Composite {
-	return bar(HSpacer{}, Composite{MinSize: Size{Width: 90}, MaxSize: Size{Width: 90}, Layout: HBox{MarginsZero: true}, Children: []Widget{
-		PushButton{AssignTo: copyBtn, Text: "复制地址", MinSize: Size{Width: 90}, OnClicked: onCopy},
-	}})
+	return bar(HSpacer{}, PushButton{AssignTo: copyBtn, Text: "复制地址", MinSize: Size{Width: 90}, OnClicked: onCopy})
 }
 
 func (a *app) lanNICRow() []Widget {
@@ -357,6 +363,7 @@ func (a *app) render() {
 		p.copy.SetVisible(host)
 		p.copy.SetEnabled(host && p.code.Text() != "")
 	} else if ipv6 {
+		a.nic6.copy.Parent().SetVisible(host)
 		a.nic6.copy.SetVisible(host)
 		a.nic6.copy.SetEnabled(host && a.shareAddress(true) != "")
 		p.codeRow.SetVisible(!host)
@@ -367,6 +374,7 @@ func (a *app) render() {
 		a.lanSearch.SetEnabled(idle)
 		a.lanSearchHint.SetVisible(search)
 		p.code.SetVisible(!search)
+		a.nic.copy.Parent().SetVisible(host)
 		a.nic.copy.SetVisible(host)
 		a.nic.copy.SetEnabled(host && a.shareAddress(false) != "")
 		p.codeRow.SetVisible(!host)
