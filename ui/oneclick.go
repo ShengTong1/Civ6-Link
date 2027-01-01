@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"civlink/core/inject"
 	"civlink/core/ipc"
@@ -67,12 +68,32 @@ func oneClickRevokeCommands() [][]string {
 	}
 }
 
-// noMatchText reports whether netsh printed its "no rules match" message
-// (zh-CN "没有规则与指定条件匹配。" or en-US "No rules match...").
+// normalizeNoMatchText lowercases s and drops all whitespace so locale wording
+// and spacing/line-wrapping differences do not affect recognition.
+func normalizeNoMatchText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, s)
+}
+
+// noMatchText reports whether netsh printed its "no rules match" message. It
+// accepts both the Windows 10/11 zh-CN wording ("没有与指定标准相匹配的规则。")
+// and the legacy wording ("没有规则与指定条件匹配。"), plus the en-US variants
+// ("No rules match the specified criteria.", "no rules match", "no rule matches"),
+// ignoring case and whitespace differences.
 func noMatchText(output string) bool {
-	s := strings.ToLower(output)
-	for _, marker := range []string{"没有规则与指定条件匹配", "no rules match", "no rule matches"} {
-		if strings.Contains(s, marker) {
+	s := normalizeNoMatchText(output)
+	for _, marker := range []string{
+		"没有与指定标准相匹配的规则", // zh-CN Windows 10/11
+		"没有规则与指定条件匹配",   // legacy zh-CN
+		"no rules match the specified criteria",
+		"no rules match",
+		"no rule matches",
+	} {
+		if strings.Contains(s, normalizeNoMatchText(marker)) {
 			return true
 		}
 	}
@@ -128,14 +149,20 @@ func hiddenNetsh(ctx context.Context, args ...string) (int, string, error) {
 	return 0, text, err
 }
 
-// ruleShown checks a single rule with the read-only show command (no admin
-// required, fully hidden).
-func ruleShown(ctx context.Context, name string) (bool, error) {
-	code, _, err := hiddenNetsh(ctx, "advfirewall", "firewall", "show", "rule", "name="+name)
+// ruleShownResult combines a show-rule netsh result into the existence answer,
+// keeping the no-match text guard in case an exit code is misleading.
+func ruleShownResult(code int, output string, err error) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return parseRuleShown(code, ""), nil
+	return parseRuleShown(code, output), nil
+}
+
+// ruleShown checks a single rule with the read-only show command (no admin
+// required, fully hidden).
+func ruleShown(ctx context.Context, name string) (bool, error) {
+	code, out, err := hiddenNetsh(ctx, "advfirewall", "firewall", "show", "rule", "name="+name)
+	return ruleShownResult(code, out, err)
 }
 
 // oneClickGameExe resolves the Civ VI executable path for the program rule.
@@ -169,14 +196,32 @@ func oneClickAllowRules(ctx context.Context, gameExe string) string {
 	return "放行成功：已添加 CivLink Civ6 LAN UDP 入站规则（未检测到游戏进程，未添加程序规则）。"
 }
 
-// oneClickRevokeRules deletes both CivLink rules and returns the note text.
-func oneClickRevokeRules(ctx context.Context) string {
-	if !oneClickAdmin() {
+// netshRunner runs one hidden netsh invocation and returns its exit code and
+// combined output. Tests inject a fake runner to avoid touching the firewall.
+type netshRunner func(ctx context.Context, args ...string) (int, string, error)
+
+// showRuleFunc reports whether a named firewall rule currently exists.
+type showRuleFunc func(ctx context.Context, name string) (bool, error)
+
+// revokeRulesWith deletes the CivLink rules that exist and returns the note
+// text. Rules that are already absent are skipped before deletion so a missing
+// game rule (never created when no Civ VI process was running) is not reported
+// as a revoke failure. At least one deletion means success; only a real netsh
+// error fails the whole revoke.
+func revokeRulesWith(ctx context.Context, admin bool, shown showRuleFunc, run netshRunner) string {
+	if !admin {
 		return oneClickAdminHint()
 	}
 	removed := false
-	for _, args := range oneClickRevokeCommands() {
-		code, out, err := hiddenNetsh(ctx, args...)
+	for _, name := range []string{FirewallRuleLAN, FirewallRuleGame} {
+		exists, err := shown(ctx, name)
+		if err != nil {
+			return "执行 netsh 失败：" + err.Error()
+		}
+		if !exists {
+			continue
+		}
+		code, out, err := run(ctx, "advfirewall", "firewall", "delete", "rule", "name="+name)
 		if err != nil {
 			return "执行 netsh 失败：" + err.Error()
 		}
@@ -189,9 +234,15 @@ func oneClickRevokeRules(ctx context.Context) string {
 		}
 	}
 	if removed {
-		return "已撤销：已删除 CivLink 的两条放行规则。"
+		return "已撤销：已删除 CivLink 的放行规则。"
 	}
 	return "未发现 CivLink 放行规则，无需撤销。"
+}
+
+// oneClickRevokeRules deletes the existing CivLink rules and returns the note
+// text.
+func oneClickRevokeRules(ctx context.Context) string {
+	return revokeRulesWith(ctx, oneClickAdmin(), ruleShown, hiddenNetsh)
 }
 
 // oneClickAllow is the "一键放行" handler: run the hidden netsh sequence in
