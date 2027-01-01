@@ -8,9 +8,12 @@ import (
 type settingsPanel struct {
 	drawer                     *walk.Composite
 	check, copyFix, restoreNIC *walk.PushButton
+	allow, revoke              *walk.PushButton
 	nicWarning, firewallNote   *walk.Label
+	oneClickStatus             *walk.Label
 	peer                       *walk.LineEdit
 	checking                   bool
+	oneClick, statusChecking   bool
 	repair                     string
 }
 
@@ -21,6 +24,12 @@ func (a *app) settingsDrawer() Composite {
 			PushButton{Text: "联机选项", OnClicked: a.advanced},
 			PushButton{Text: "状态与工具", OnClicked: a.tools}),
 		bar(fieldLabel("好友 IP 地址"), LineEdit{AssignTo: &p.peer, StretchFactor: 1, CueBanner: "输入好友的 IP", MaxLength: 80, OnTextChanged: a.clearFirewallResult}),
+		bar(PushButton{AssignTo: &p.allow, Text: "一键放行", MinSize: Size{Width: 92},
+				ToolTipText: "需要管理员权限。请通过 CivLinkLauncher.exe 以管理员身份启动。", OnClicked: a.oneClickAllow},
+			PushButton{AssignTo: &p.revoke, Text: "一键撤销", MinSize: Size{Width: 92},
+				ToolTipText: "需要管理员权限。请通过 CivLinkLauncher.exe 以管理员身份启动。", OnClicked: a.oneClickRevoke},
+			HSpacer{},
+			Label{AssignTo: &p.oneClickStatus, TextColor: dim, EllipsisMode: EllipsisEnd}),
 		bar(PushButton{AssignTo: &p.check, Text: "检查防火墙状态", MinSize: Size{Width: 116}, OnClicked: a.checkFirewall},
 			PushButton{AssignTo: &p.copyFix, Text: "复制管理员修复命令", Visible: false, OnClicked: a.copyFirewallFix}, HSpacer{}),
 		Label{AssignTo: &p.firewallNote, TextColor: dim, EllipsisMode: EllipsisEnd},
@@ -49,6 +58,10 @@ func (a *app) showSettings(open bool) {
 	a.settingsButton.SetText("⚙ 设置")
 	if open {
 		a.settingsButton.SetText("关闭设置")
+		a.refreshOneClickStatus()
+		if !oneClickAdmin() && p.firewallNote.Text() == "" {
+			p.firewallNote.SetText(oneClickAdminHint())
+		}
 	}
 }
 

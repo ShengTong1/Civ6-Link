@@ -129,7 +129,7 @@ func RunPage(smoke bool, page int) error {
 		a.restoreDirect()
 	}
 	a.mw.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
-		if a.busy || a.settings.checking {
+		if a.busy || a.settings.checking || a.settings.oneClick {
 			*canceled = true
 			a.feedback.SetText("正在处理，请稍候再关闭。")
 		} else if a.session != nil {
@@ -352,6 +352,9 @@ func (a *app) render() {
 	a.settings.restoreNIC.SetEnabled(idle && !a.settings.checking)
 	a.settings.restoreNIC.SetVisible(a.nic.loadErr != nil)
 	a.settings.nicWarning.SetVisible(a.nic.loadErr != nil)
+	allow, revoke := oneClickEnabled(a.settings.oneClick, a.settings.checking, idle)
+	a.settings.allow.SetEnabled(allow)
+	a.settings.revoke.SetEnabled(revoke)
 	if cloud {
 		p.adminRow.SetVisible(host)
 		p.relayRow.SetVisible(host)
